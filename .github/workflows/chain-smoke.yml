@@ -20,6 +20,11 @@ jobs:
         with:
           go-version: '1.26.0'
           cache: false
+      - name: Expose versioned Go executable for Ignite
+        run: |
+          mkdir -p "$HOME/go/bin"
+          ln -sf "$(command -v go)" "$HOME/go/bin/go1.26.0"
+          echo "$HOME/go/bin" >> "$GITHUB_PATH"
       - name: Install Ignite
         run: |
           export DO_NOT_TRACK=1

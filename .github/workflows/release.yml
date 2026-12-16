@@ -14,12 +14,15 @@
 # default branch.
 on: push
 
+permissions:
+  contents: write
+
 jobs:
   might_release:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v2
+        uses: actions/checkout@v4
         with:
           fetch-depth: 0
 
@@ -27,14 +30,41 @@ jobs:
         id: vars
         uses: ignite/cli/actions/release/vars@main
 
-      - name: Issue Release Assets
-        uses: ignite/cli/actions/cli@main
+      - name: Set up Go
         if: ${{ steps.vars.outputs.should_release == 'true' }}
+        uses: actions/setup-go@v5
         with:
-          args: chain build --release --release.prefix ${{ steps.vars.outputs.tarball_prefix }} -t linux:amd64 -t darwin:amd64 -t darwin:arm64 -y
+          go-version: '1.26.0'
+          cache: false
+
+      - name: Expose versioned Go executable for Ignite
+        if: ${{ steps.vars.outputs.should_release == 'true' }}
+        run: |
+          mkdir -p "$HOME/go/bin"
+          ln -sf "$(command -v go)" "$HOME/go/bin/go1.26.0"
+          echo "$HOME/go/bin" >> "$GITHUB_PATH"
+
+      - name: Install Cosmos-compatible Ignite
+        if: ${{ steps.vars.outputs.should_release == 'true' }}
+        run: |
+          export DO_NOT_TRACK=1
+          tmp="$(mktemp -d)"
+          curl -fsSL https://codeload.github.com/ignite/cli/tar.gz/refs/tags/v28.11.2 \
+            | tar -xz -C "$tmp" --strip-components=1
+          (cd "$tmp" && go build -o "$(go env GOPATH)/bin/ignite" ./ignite/cmd/ignite)
+          rm -rf "$tmp"
+          ignite version
+
+      - name: Issue Release Assets
+        if: ${{ steps.vars.outputs.should_release == 'true' }}
+        run: |
+          ignite chain build --release \
+            --release.prefix "$RELEASE_PREFIX" \
+            -t linux:amd64 -t darwin:amd64 -t darwin:arm64 -y
         env:
           DO_NOT_TRACK: 1
           GOFLAGS: "-buildvcs=false"
+          RELEASE_PREFIX: ${{ steps.vars.outputs.tarball_prefix }}
 
       - name: Delete the "latest" Release
         uses: dev-drprasad/delete-tag-and-release@v0.2.1
