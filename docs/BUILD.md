@@ -2,17 +2,23 @@
 
 Companion to **Nexura L0 Specification v0.1**. Each phase has a goal, the work, and an acceptance test. Do not start a phase until the previous one passes.
 
-**Current status:** Phases 0–2 are complete. The Cosmos-compatible Ignite CLI (v28.11.2), Go toolchain, and buf are pinned in the setup scripts. The chain scaffold boots locally, the Nexura protos are generated, and the standalone ramp FSM tests pass. Chain keepers and business logic remain future phases.
+**Current status (16 Dec 2026):** Phases 0-2 are complete. The Cosmos-compatible Ignite CLI (v28.11.2), Go toolchain, and buf are pinned in the setup scripts. The chain scaffold boots locally, the Nexura protos are generated, and the standalone ramp FSM tests pass. The `gateway/` ramp simulation passes CI and is live on Cloudflare Workers (`https://nexura-core.kaelentechnologies.workers.dev/`). Chain keepers and business logic (Phases 3+) are not started: every `msg_server.go` is still the empty scaffold. **Now working on:** Daraja sandbox access for the Phase 7/9 provider adapter (see `docs/DEPLOYMENT.md`, section 10).
 
-## Layout in this kit
+## Layout of this repo
 
 ```
+gateway/                   ramp simulation API (Workers/Vercel), mirrors the Go FSM
 scripts/00-setup.sh        toolchain install (Go, Ignite, buf)
-scripts/01-scaffold.sh     scaffold chain + 5 modules with Ignite
+scripts/01-scaffold.sh     scaffold chain + 5 modules with Ignite (already run; kept for rebuilding)
 scripts/02-localnet.sh     single-node testnet
-proto/nexura/...           contracts for ramp, fiatoracle, zoneregistry
+scripts/03-fsm-test.sh     runs the ramp FSM tests alone
+proto/nexura/...           contracts for ramp, fiatoracle, zoneregistry (source of truth)
+proto/nexuracore/...       Ignite-scaffolded protos (module, params, genesis)
+x/<module>/                five modules, currently scaffold only
 x/ramp/types/fsm.go        deterministic intent state machine (pure Go)
 x/ramp/types/fsm_test.go   tests for the state machine
+app/, cmd/, api/           generated app wiring, binary, and pulsar code (do not hand-edit)
+docs/                      this file, DEPLOYMENT.md, generated openapi
 ```
 
 ## Phase 0: toolchain
