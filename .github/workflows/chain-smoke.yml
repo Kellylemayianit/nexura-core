@@ -5,8 +5,8 @@ on:
   workflow_dispatch:
     inputs:
       ignite_version:
-        description: "Ignite version, e.g. v29.9.0, or 'latest' for the newest release candidate"
-        default: "v29.9.0"
+        description: "Ignite tag. Keep v28.11.2: the chain was scaffolded with it (v29 needs a go.mod tool entry for buf)."
+        default: "v28.11.2"
 
 jobs:
   chain:
@@ -25,14 +25,14 @@ jobs:
           mkdir -p "$HOME/go/bin"
           ln -sf "$(command -v go)" "$HOME/go/bin/go1.26.0"
           echo "$HOME/go/bin" >> "$GITHUB_PATH"
-      - name: Install Ignite
+      - name: Install Ignite (built from source, same as release.yml)
         run: |
           export DO_NOT_TRACK=1
-          if [ "$IGNITE_VERSION" = "latest" ]; then
-            curl -fsSL 'https://get.ignite.com/cli!' | bash
-          else
-            curl -fsSL "https://get.ignite.com/cli@${IGNITE_VERSION}!" | bash
-          fi
+          tmp="$(mktemp -d)"
+          curl -fsSL "https://codeload.github.com/ignite/cli/tar.gz/refs/tags/${IGNITE_VERSION}" \
+            | tar -xz -C "$tmp" --strip-components=1
+          (cd "$tmp" && go build -o "$(go env GOPATH)/bin/ignite" ./ignite/cmd/ignite)
+          rm -rf "$tmp"
           ignite version
       - name: Scaffold chain around the repo files
         run: bash scripts/01-scaffold.sh
