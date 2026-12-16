@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Scaffolds the Hub chain AROUND the files already in this repo.
+# Scaffolds the Hub chain around the files already in this repo.
 set -euo pipefail
+export DO_NOT_TRACK=1
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 
 # Ignite v30+ uses "ignite cosmos ..."; v29 and older use plain "ignite ...".
@@ -9,6 +10,7 @@ echo "Using: $IGN"
 ignite version | head -3
 
 TMP="$(mktemp -d)"
+trap 'rm -rf "$TMP"' EXIT
 cd "$TMP"
 
 scaffold_chain() {
@@ -27,19 +29,10 @@ scaffold_chain() {
 scaffold_chain
 
 cd nexura-core
-
-# Ignite asks a yes/no question if the chain has uncommitted changes, and a CI runner
-# cannot answer it. Commit after every step so it never needs to ask.
-git config user.email "scaffold@local"
-git config user.name "scaffold"
-commit_all() { git add -A && git commit -qm "$1" || true; }
-commit_all "chain scaffold"
-
 for SPEC in "fiatoracle --dep bank" "zoneregistry --ibc" "ramp --dep bank" "nexuratex --dep bank" "identitymap"; do
   echo "=== scaffolding module: $SPEC"
   # shellcheck disable=SC2086
-  $IGN scaffold module $SPEC
-  commit_all "scaffold module $SPEC"
+  $IGN scaffold module $SPEC --yes
 done
 
 # Copy generated files into the repo WITHOUT overwriting anything we already have.

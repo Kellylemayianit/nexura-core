@@ -1,0 +1,19 @@
+syntax = "proto3";
+package nexura.fiatoracle.v1;
+
+option go_package = "github.com/Kellylemayianit/nexura-core/x/fiatoracle/types";
+
+import "google/api/annotations.proto";
+import "gogoproto/gogo.proto";
+import "nexura/fiatoracle/v1/fiatoracle.proto";
+
+service Query {
+  rpc Params(QueryParamsRequest) returns (QueryParamsResponse) {
+    option (google.api.http).get = "/nexura/fiatoracle/v1/params";
+  }
+}
+
+message QueryParamsRequest {}
+message QueryParamsResponse {
+  Params params = 1 [(gogoproto.nullable) = false];
+}

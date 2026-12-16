@@ -1,0 +1,15 @@
+syntax = "proto3";
+package nexuracore.nexuratex;
+
+import "amino/amino.proto";
+import "gogoproto/gogo.proto";
+
+option go_package = "github.com/Kellylemayianit/nexura-core/x/nexuratex/types";
+
+// Params defines the parameters for the module.
+message Params {
+  option (amino.name) = "nexuracore/x/nexuratex/Params";
+  option (gogoproto.equal) = true;
+
+
+}

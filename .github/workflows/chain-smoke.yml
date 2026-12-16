@@ -18,10 +18,11 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
-          go-version: stable
+          go-version: '1.26.0'
           cache: false
       - name: Install Ignite
         run: |
+          export DO_NOT_TRACK=1
           if [ "$IGNITE_VERSION" = "latest" ]; then
             curl -fsSL 'https://get.ignite.com/cli!' | bash
           else
@@ -30,11 +31,6 @@ jobs:
           ignite version
       - name: Scaffold chain around the repo files
         run: bash scripts/01-scaffold.sh
-      - name: Show dependency versions (diagnostic)
-        run: |
-          head -12 go.mod || true
-          echo "--- opentelemetry lines:"
-          grep -n "opentelemetry" go.mod || true
       - name: Build
         run: go build ./...
       - name: Unit tests
@@ -43,7 +39,7 @@ jobs:
       - name: Boot a single node and read the block height
         run: |
           IGN="$(bash scripts/ignite-cmd.sh)"
-          $IGN chain serve --reset-once > chain.log 2>&1 &
+          $IGN chain serve --reset-once --yes --quit-on-fail > chain.log 2>&1 &
           for i in $(seq 1 60); do
             sleep 5
             curl -s localhost:26657/status >/dev/null && break

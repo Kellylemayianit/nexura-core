@@ -2,7 +2,7 @@
 
 Companion to **Nexura L0 Specification v0.1**. Each phase has a goal, the work, and an acceptance test. Do not start a phase until the previous one passes.
 
-**Status of this kit:** written in a sandbox with no Go toolchain and no network, so nothing here has been compiled. The proto files and `x/ramp/types/fsm.go` are written to be dropped in; expect to fix small version-specific details (proto imports, Go version) when you first build.
+**Current status:** Phases 0–2 are complete. The Cosmos-compatible Ignite CLI (v28.11.2), Go toolchain, and buf are pinned in the setup scripts. The chain scaffold boots locally, the Nexura protos are generated, and the standalone ramp FSM tests pass. Chain keepers and business logic remain future phases.
 
 ## Layout in this kit
 

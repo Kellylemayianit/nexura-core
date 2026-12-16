@@ -1,0 +1,17 @@
+syntax = "proto3";
+package nexuracore.nexuratex;
+
+import "amino/amino.proto";
+import "gogoproto/gogo.proto";
+import "nexuracore/nexuratex/params.proto";
+
+option go_package = "github.com/Kellylemayianit/nexura-core/x/nexuratex/types";
+
+// GenesisState defines the nexuratex module's genesis state.
+message GenesisState {
+  // params defines all the parameters of the module.
+  Params params = 1 [
+    (gogoproto.nullable) = false,
+    (amino.dont_omitempty) = true
+  ];
+}

@@ -1,0 +1,13 @@
+syntax = "proto3";
+package nexuracore.zoneregistry;
+
+option go_package = "github.com/Kellylemayianit/nexura-core/x/zoneregistry/types";
+
+message ZoneregistryPacketData {
+    oneof packet {
+        NoData noData = 1;
+    }
+}
+
+message NoData {
+}
