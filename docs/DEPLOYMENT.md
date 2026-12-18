@@ -41,22 +41,31 @@ parity check) and `ramp-state-machine-go` runs the Go state machine tests. Green
 
 ## 3. Secrets (you do this once)
 
-Worker `nexura-core` -> **Settings -> Variables and Secrets -> Add**, type **Secret**. Generate each value yourself
-(do not paste secrets into chats or the repo):
+**Nobody issues these. You make each one yourself** (a long random string) and paste it into Cloudflare. Never paste
+them into a chat, an email or the repo.
 
-| Name | What it protects | How to make it |
-|---|---|---|
-| `ADMIN_KEY` | Creating developers, issuing keys, the ramp simulation's admin actions | `openssl rand -hex 32` |
-| `ENCRYPTION_KEY` | Encrypts customers' AI provider keys at rest | `openssl rand -base64 32` |
-| `API_KEY` | The ramp simulation's user routes | `openssl rand -hex 32` |
-| `ATTESTOR_KEY` | The ramp simulation's attest route | `openssl rand -hex 32` |
-| `CALLBACK_TOKEN` | Secret path for Daraja callbacks (section 7) | `openssl rand -hex 24` |
+**Where to add them:** dash.cloudflare.com -> Workers & Pages -> `nexura-core` -> **Settings -> Variables and Secrets
+-> Add**. Set **Type = Secret** (not "Text"), type the name exactly as below, paste the value, then **Deploy**.
+Secrets are write-only: Cloudflare will not show a value again, so **save each one in a password manager first**.
 
-No `openssl`? Use any password manager's generator for 32+ random characters (for `ENCRYPTION_KEY` it must be base64
-of exactly 32 bytes, so use `openssl rand -base64 32` or a base64 generator set to 32 bytes).
+**Make a value** (any one way):
+- Any computer, in the browser: press F12, open **Console**, paste one line, press Enter.
+  - Hex key: `[...crypto.getRandomValues(new Uint8Array(32))].map(b=>b.toString(16).padStart(2,'0')).join('')`
+  - Base64 key (for `ENCRYPTION_KEY`): `btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(32))))`
+- Mac, Linux or Windows WSL: `openssl rand -hex 32` (or `openssl rand -base64 32` for `ENCRYPTION_KEY`).
 
-A route whose key is missing is **closed** (401/503), never open. Keep `ENCRYPTION_KEY` safe: if you lose it, stored
-customer provider keys cannot be decrypted; if it leaks, rotate it and ask customers to re-add their keys.
+| Name | Needed now? | What it is for | Format |
+|---|---|---|---|
+| `ADMIN_KEY` | **Yes** | Your master key. Creates developers, marks them verified, issues and revokes their API keys, reads usage for invoicing. Whoever has it controls the platform. | hex |
+| `ENCRYPTION_KEY` | **Yes** | Encrypts your customers' AI provider keys (OpenAI, Anthropic...) before they are stored. Lose it and stored provider keys cannot be read back; leak it and they are exposed. | base64 of exactly 32 bytes |
+| `API_KEY` | Optional | Opens the ramp **simulation** routes to users (`/v1/intents`, `/v1/simulate/*`). Not used by the AI, loyalty or recommendation products. | hex |
+| `ATTESTOR_KEY` | Optional | Lets the simulation's attestors report payments. Keep it different from `API_KEY`. | hex |
+| `CALLBACK_TOKEN` | Later | The secret in the Daraja callback URL, so only Safaricom's calls are accepted. Needed when you build the Daraja toolkit. | hex |
+
+**Minimum to start selling the products: `ADMIN_KEY` and `ENCRYPTION_KEY`.** Developers never see these. They get their
+own API keys (`nx_test_...`), which you create with the admin key (section 5).
+
+A route whose key is missing is **closed** (it answers 401/503), never open, so skipping the optional ones is safe.
 
 ## 4. Verify
 

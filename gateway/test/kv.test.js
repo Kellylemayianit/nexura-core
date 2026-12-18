@@ -46,7 +46,7 @@ test('Worker entry: D1 + KV bindings, full flow; legacy routes locked without AP
   const root = await (await req('/')).json();
   assert.equal(root.storage, 'd1');
   assert.equal(root.cache, 'kv');
-  assert.equal((await req('/v1/selftest')).status, 401); // API_KEY unset => locked, not open
+  assert.equal((await req('/v1/selftest')).status, 503); // API_KEY unset => closed, not open
 
   const dev = await (await req('/v1/admin/developers', { method: 'POST', headers: { 'x-admin-key': 'adm' }, body: JSON.stringify({ name: 'K', email: 'k@x.com' }) })).json();
   await req(`/v1/admin/developers/${dev.id}`, { method: 'PATCH', headers: { 'x-admin-key': 'adm' }, body: JSON.stringify({ kyc: 'verified' }) });

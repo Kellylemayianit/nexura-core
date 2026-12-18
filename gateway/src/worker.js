@@ -10,13 +10,12 @@
 import { handle, createStore } from './handler.js';
 import { KVCache } from './store.js';
 
-const store = createStore();
-const locked = crypto.randomUUID(); // used when API_KEY is not set, so the routes fail closed
+const store = createStore(); // note: no random values or async work here; Workers forbids that in global scope
 
 export default {
   fetch(request, env) {
     return handle(request, store, {
-      apiKey: env?.API_KEY ?? locked,
+      apiKey: env?.API_KEY, // unset = that role answers 503 (closed)
       db: env?.DB,
       cache: env?.NEXURA_CACHE ? new KVCache(env.NEXURA_CACHE) : undefined,
       adminKey: env?.ADMIN_KEY,

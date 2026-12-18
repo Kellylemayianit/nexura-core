@@ -3,10 +3,9 @@
 import { handle, createStore } from '../src/handler.js';
 
 const store = createStore();
-const locked = crypto.randomUUID();
 
 export default {
   fetch(request) {
-    return handle(request, store, { apiKey: process.env.API_KEY ?? locked, adminKey: process.env.ADMIN_KEY, attestorKey: process.env.ATTESTOR_KEY, callbackToken: process.env.CALLBACK_TOKEN });
+    return handle(request, store, { apiKey: process.env.API_KEY, adminKey: process.env.ADMIN_KEY, attestorKey: process.env.ATTESTOR_KEY, callbackToken: process.env.CALLBACK_TOKEN });
   },
 };
