@@ -42,6 +42,14 @@ func TestOnRampQuarantineReject(t *testing.T) {
 		[]Event{EvRequestFunds, EvFiatConfirmed, EvQuarantine, EvRejectQuarantine}, StateRefunded)
 }
 
+func TestOnRampDisputedDepositIsHeldNotExpired(t *testing.T) {
+	run(t, KindOnRamp, StateCreated, []Event{EvRequestFunds, EvQuarantine, EvRejectQuarantine}, StateRefunded)
+	run(t, KindOnRamp, StateCreated, []Event{EvRequestFunds, EvQuarantine, EvReleaseQuarantine, EvMinted}, StateSettled)
+	if _, err := Next(KindOnRamp, StateQuarantined, EvExpire); err == nil {
+		t.Fatal("a quarantined deposit must not be expirable")
+	}
+}
+
 func TestOffRampHappyPath(t *testing.T) {
 	run(t, KindOffRamp, StateCreated,
 		[]Event{EvStartPayout, EvPayoutConfirmed, EvBurned}, StateSettled)

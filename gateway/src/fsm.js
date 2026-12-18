@@ -32,6 +32,7 @@ const TRANSITIONS = [
   ['on_ramp', 'AWAITING_FIAT', 'FIAT_CONFIRMED', 'ATTESTED'],
   ['on_ramp', 'AWAITING_FIAT', 'UNDERPAID', 'UNDERPAID'],
   ['on_ramp', 'AWAITING_FIAT', 'EXPIRE', 'EXPIRED'],
+  ['on_ramp', 'AWAITING_FIAT', 'QUARANTINE', 'QUARANTINED'], // attestors disagree: hold for review, never expire
   ['on_ramp', 'UNDERPAID', 'REFUNDED', 'REFUNDED'],
   ['on_ramp', 'ATTESTED', 'MINTED', 'SETTLED'],
   ['on_ramp', 'ATTESTED', 'QUARANTINE', 'QUARANTINED'],

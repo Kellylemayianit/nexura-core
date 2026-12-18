@@ -1,5 +1,17 @@
 {
-  "name": "nexura-gateway-mock",
+  // Must match the Worker's name in the Cloudflare dashboard (your URL starts with it).
+  "name": "nexura-core",
   "main": "src/worker.js",
-  "compatibility_date": "2025-11-01"
+  "compatibility_date": "2025-11-01",
+
+  // D1 holds all platform state (accounts, keys, usage, ledger, logs, recommendations).
+  // The schema is created automatically on the first request (src/schema.js).
+  "d1_databases": [
+    { "binding": "DB", "database_name": "nexura-platform", "database_id": "f8b60c22-69bf-45dc-b0f8-196f20a0df26" }
+  ],
+
+  // KV caches AI responses only. Optional: without it the cache falls back to D1.
+  "kv_namespaces": [
+    { "binding": "NEXURA_CACHE", "id": "4d68c831770b4c1cb744b0636e6460db" }
+  ]
 }

@@ -79,6 +79,7 @@ var transitions = map[key]State{
 	{KindOnRamp, StateAwaitingFiat, EvFiatConfirmed}:  StateAttested,
 	{KindOnRamp, StateAwaitingFiat, EvUnderpaid}:      StateUnderpaid,
 	{KindOnRamp, StateAwaitingFiat, EvExpire}:         StateExpired,
+	{KindOnRamp, StateAwaitingFiat, EvQuarantine}:     StateQuarantined, // attestors disagree: hold for review, never expire
 	{KindOnRamp, StateUnderpaid, EvRefunded}:          StateRefunded,
 	{KindOnRamp, StateAttested, EvMinted}:             StateSettled,
 	{KindOnRamp, StateAttested, EvQuarantine}:         StateQuarantined,

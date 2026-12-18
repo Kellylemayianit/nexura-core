@@ -1,131 +1,138 @@
 # Deployment guide
 
-Everything here works from a browser. Nothing needs to be installed on your PC.
+Everything here works from a browser plus `curl`. Nothing needs to be installed on your PC.
 
-## Status (16 Dec 2026)
+## Status (17 Dec 2026)
 
-| Step | State |
+| Item | State |
 |---|---|
-| 1. Repo on GitHub (`Kellylemayianit/nexura-core`, private) | Done |
-| 2. `ci` workflow (gateway tests + Go FSM test) | Done, all green |
-| 3. Gateway deployed | Done on Cloudflare Workers: `https://nexura-core.kaelentechnologies.workers.dev/` |
-| 4. Verify deployment | Root URL responds. Re-run the full table in section 4 with your key. |
-| 5. `chain-smoke` (boot a chain in the cloud) | Not confirmed. Run it and record the block height here. |
-| 6-8. Secrets, Daraja hardening, troubleshooting | Reference |
-| 10. Daraja sandbox credentials | **In progress** |
+| Repo on GitHub, CI green | Done |
+| Worker `nexura-core` deployed from GitHub (Workers Builds, branch `main`, root `gateway`) | Done. Every commit to `main` redeploys. |
+| D1 database `nexura-platform` and KV namespace `nexura-cache` | Created. Bound in `gateway/wrangler.jsonc`. |
+| Worker secrets (`ADMIN_KEY`, `ENCRYPTION_KEY`, `API_KEY`, `ATTESTOR_KEY`, `CALLBACK_TOKEN`) | **You set these (section 3).** |
+| First pilot developer onboarded | Not yet (section 5) |
+| Daraja sandbox toolkit | Not started |
+| `chain-smoke` (boot the chain in CI) | Not confirmed green. Not needed for the product track. |
 
 ## 0. What runs where
 
-| Piece | Folder | Where it runs |
-|---|---|---|
-| Ramp logic simulation (API) | `gateway/` | **Cloudflare Workers** (live). Vercel also works. |
-| Automated tests | `.github/workflows/` | **GitHub Actions** (free cloud runners) |
-| Hub chain (Go) | repo root | GitHub Actions for build/boot tests now; a VPS or validator servers later |
-
-Vercel and Workers cannot run the chain: they run short request handlers, and a blockchain node is a
-long-running process with disk storage.
-
-## 1. Repo on GitHub (done)
-
-Keep the repo **Private**. Everything for the gateway lives in `gateway/`; the chain lives at the repo
-root (`app/`, `cmd/`, `x/`, `proto/`). Do not keep a second copy of the gateway at the root: it
-drifts from `gateway/` and makes it unclear which one is deployed.
-
-## 2. Automatic tests (done)
-
-Repo page -> **Actions** tab. `ci` runs on every push to `main` and on pull requests:
-
-- **gateway-tests:** `npm test` inside `gateway/` (19 tests).
-- **ramp-state-machine-go:** runs only `fsm.go` and `fsm_test.go`. It does not yet run `go test ./...`.
-
-Green tick = passed, red cross = failed, yellow dot = running.
-
-## 3. Deploy the gateway (done on Workers)
-
-The host must be told the app lives in the `gateway` folder (**Root Directory = `gateway`**). If you ever
-see the Worker serve old code, check this setting first (Worker -> **Settings -> Build**).
-
-### Cloudflare Workers (current)
-1. dash.cloudflare.com -> **Workers & Pages** -> the `nexura-core` Worker, connected to the GitHub repo.
-2. Build settings: **Root directory** = `gateway`. It reads `gateway/wrangler.jsonc` (entry `src/worker.js`).
-3. **Settings -> Variables and Secrets:** secret `API_KEY` must exist. Redeploy after adding it.
-
-### Vercel (optional second host)
-1. vercel.com -> **Add New -> Project** -> import `nexura-core`.
-2. **Root Directory:** `gateway`. **Framework Preset:** Other. Build and output settings empty.
-3. Environment variable `API_KEY` with a long random value (32+ characters). **Deploy.**
-   `gateway/vercel.json` sends every path to `api/index.js`.
-
-(Dashboard labels change over time; if a field has moved, look for "root directory" in build settings.)
-
-**Important: set `API_KEY`.** The gateway only checks the key when `API_KEY` is set. If it is missing,
-every route is open to anyone with the URL. Only `/` and `/v1/health` are meant to be public.
-
-## 4. Verify the deployment
-
-Replace `HOST` (`nexura-core.kaelentechnologies.workers.dev`) and `KEY`:
-
-| URL | Expect |
+| Piece | Where |
 |---|---|
-| `https://HOST/` | JSON with the endpoint list |
-| `https://HOST/v1/selftest?key=KEY` | `"failed": 0` and `"total": 14` |
-| `https://HOST/v1/simulate/offramp_ambiguous_then_paid?key=KEY` | step trace ending in `SETTLED`, with one rejected step |
-| `https://HOST/v1/fsm?key=KEY` | table of allowed transitions |
-| `https://HOST/v1/selftest` (no key) | `401 UNAUTHORIZED` |
+| API (platform products + ramp simulation) | Cloudflare Worker `nexura-core` (`gateway/`) |
+| All platform state (accounts, keys, usage, ledger, logs, recommendations) | Cloudflare **D1** `nexura-platform` |
+| AI response cache | Cloudflare **KV** `nexura-cache` (optional; falls back to D1) |
+| Tests | GitHub Actions |
+| Hub chain (Go) | Not deployed. Parked until the product track has paying users. |
 
-If the last row returns 200 instead of 401, `API_KEY` is not set on the host.
+Why both D1 and KV: D1 gives transactions, atomic counters and constraints, so the ledger and quotas stay correct
+under parallel load. KV is eventually consistent and cannot do that, so it only holds the cache, where staleness is
+harmless. Vercel cannot host the platform APIs (no D1); use the Worker.
 
-For anything other than quick browser checks, send the key as a header instead of `?key=`:
-`curl -H "x-api-key: KEY" https://HOST/v1/selftest`
+## 1. How a deploy happens
 
-## 5. Boot the chain in the cloud (no editor, no downloads)
+Commit to `main` (upload or edit files on GitHub) -> Cloudflare builds `gateway/` and runs `npx wrangler deploy` ->
+the bindings in `gateway/wrangler.jsonc` attach automatically. Watch it under the Worker -> **Deployments**.
+The URL does not change. The database schema is created by the Worker itself on its first request.
 
-Repo -> **Actions -> chain-smoke -> Run workflow**.
+## 2. Tests
 
-It installs Go and Ignite on GitHub's machines, builds the Hub chain, starts one node and prints the
-latest block height. A block height above 0 means a chain is producing blocks. Download the `chain-log`
-artifact from the run page to read the full log.
+Actions tab -> `ci`: `gateway-tests` runs all gateway tests on Node 22 (including the Go/JavaScript state-machine
+parity check) and `ramp-state-machine-go` runs the Go state machine tests. Green tick = passed.
 
-Note: the chain scaffold is now committed, so the workflow's "Scaffold" step is mostly redundant. Also,
-`chain-smoke` defaults to Ignite v29.9.0 while `release.yml` and `scripts/00-setup.sh` pin v28.11.2. Pick
-one before relying on either.
+## 3. Secrets (you do this once)
 
-## 6. Secrets: the rules
-- Never commit keys, tokens, `.env`, `.dev.vars` (the `.gitignore` already blocks them).
-- App secrets live in Vercel or Cloudflare settings. CI secrets live in repo Settings -> Secrets and variables -> Actions.
-- If a secret is ever committed, treat it as leaked: rotate it, don't just delete the file.
-- Keep the repo Private.
-- This applies to the Daraja Consumer Key, Consumer Secret and Passkey (section 10).
+Worker `nexura-core` -> **Settings -> Variables and Secrets -> Add**, type **Secret**. Generate each value yourself
+(do not paste secrets into chats or the repo):
 
-## 7. Before pointing Safaricom Daraja at it
-The callback route `/v1/callbacks/daraja/stk` is open (Daraja can't send custom headers). Today it only
-logs and detects duplicate callbacks. Before real callbacks:
+| Name | What it protects | How to make it |
+|---|---|---|
+| `ADMIN_KEY` | Creating developers, issuing keys, the ramp simulation's admin actions | `openssl rand -hex 32` |
+| `ENCRYPTION_KEY` | Encrypts customers' AI provider keys at rest | `openssl rand -base64 32` |
+| `API_KEY` | The ramp simulation's user routes | `openssl rand -hex 32` |
+| `ATTESTOR_KEY` | The ramp simulation's attest route | `openssl rand -hex 32` |
+| `CALLBACK_TOKEN` | Secret path for Daraja callbacks (section 7) | `openssl rand -hex 24` |
 
-- Add a secret path token (e.g. `/v1/callbacks/daraja/stk/<random>`) and reject any other path.
-- Verify every callback and de-duplicate it (duplicate detection already exists).
-- Confirm with an STK Push query (transaction status) before trusting it.
-- Only then pass it to the engine. Never credit anything from the callback body alone.
+No `openssl`? Use any password manager's generator for 32+ random characters (for `ENCRYPTION_KEY` it must be base64
+of exactly 32 bytes, so use `openssl rand -base64 32` or a base64 generator set to 32 bytes).
+
+A route whose key is missing is **closed** (401/503), never open. Keep `ENCRYPTION_KEY` safe: if you lose it, stored
+customer provider keys cannot be decrypted; if it leaks, rotate it and ask customers to re-add their keys.
+
+## 4. Verify
+
+Send keys in **headers** (URLs end up in logs). Replace HOST (`nexura-core.kaelentechnologies.workers.dev`):
+
+```
+curl https://HOST/
+# expect "storage": "d1" and "cache": "kv"
+
+curl -H "x-api-key: YOUR_API_KEY" https://HOST/v1/selftest
+# expect "failed": 0
+
+curl https://HOST/v1/selftest
+# expect 401 (or 503 if API_KEY is not set yet)
+
+curl -H "x-admin-key: YOUR_ADMIN_KEY" https://HOST/v1/admin/developers
+# expect {"developers": []} on a fresh database
+```
+
+## 5. Onboard a pilot developer
+
+```
+# 1. create
+curl -X POST https://HOST/v1/admin/developers -H "x-admin-key: ADMIN" -H "content-type: application/json" \
+  -d '{"name":"Pilot One","email":"dev@example.com"}'
+# 2. after YOU verify their identity (vendor or by hand), mark it
+curl -X PATCH https://HOST/v1/admin/developers/DEV_ID -H "x-admin-key: ADMIN" -H "content-type: application/json" \
+  -d '{"kyc":"verified"}'
+# 3. issue a sandbox key (shown once)
+curl -X POST https://HOST/v1/admin/developers/DEV_ID/keys -H "x-admin-key: ADMIN" -H "content-type: application/json" \
+  -d '{"env":"sandbox"}'
+```
+
+Send the key over a private channel. For production, verify their business, set `{"kyb":"verified"}`, then issue
+`{"env":"production"}`. Do not store passport images in this system.
+
+**Invoicing:** `GET /v1/admin/developers/DEV_ID/usage?days=30` returns calls and AI tokens per day and product.
+
+## 6. Free-plan limits to know (checked 17 Dec 2026)
+
+| Limit (Workers Free) | Value | What it means here |
+|---|---|---|
+| D1 rows written | 100,000 / day | Each product call writes about 2 to 4 rows, so roughly 25,000 to 50,000 calls a day |
+| D1 rows read | 5,000,000 / day | A recommendation call reads that space's events (max 20,000), so keep catalogs small or upgrade |
+| D1 enforcement | queries **fail** past the daily limit (since 1 Sep 2026) | Unlikely for pilots; the Worker answers 5xx until 00:00 UTC |
+| D1 queries per request | 50 | Handlers stay below this; heavy contention on one ledger can approach it and returns a clean 503 "busy" |
+| KV writes | 1,000 / day | Only the AI cache writes here; when exhausted, calls still work, just uncached |
+| D1 database size | 500 MB | Plenty for pilots |
+
+The Workers Paid plan ($5/month) lifts these. Consider it before the first paying client.
+
+## 7. Daraja callbacks
+
+The callback URL is `https://HOST/v1/callbacks/daraja/stk/<CALLBACK_TOKEN>`. It is disabled until `CALLBACK_TOKEN`
+is set, a wrong token answers 404, and it is rate limited (120 per minute). Callbacks are recorded in their own log
+(`GET /v1/callbacks`), apart from the event log, so a flood cannot erase real events.
+
+Still to do before real callbacks: verify each one by querying STK Push status, and never credit anything from the
+callback body alone. Callback records currently live in memory (they reset on restart); persist them in D1 when the
+Daraja toolkit is built.
 
 ## 8. Troubleshooting
 
-| Symptom | Likely cause and fix |
+| Symptom | Likely cause |
 |---|---|
-| Vercel build says no entrypoint | Root Directory isn't `gateway`. |
-| Every URL returns 404 on Vercel | `vercel.json` missing from `gateway/`, or Root Directory wrong. |
-| 401 on every call | Missing or wrong key. Use `?key=` or the `x-api-key` header. |
-| No-key request returns 200 | `API_KEY` is not set on the host. Add it and redeploy. |
-| Stateful endpoints forget intents | Serverless instances restart; use `/v1/simulate/*` and `/v1/selftest` for reliable checks. |
-| Worker serves old code | Root directory not `gateway`, or the last deploy failed. Check the deployment log. |
+| `GET /` shows `"storage": "none"` | The D1 binding is missing. Check `gateway/wrangler.jsonc` and the last deployment. |
+| Platform calls answer 503 `STORAGE_NOT_CONFIGURED` | Same as above. |
+| 401 on every call | Missing or wrong key header, or the secret is not set. |
+| 503 `ROLE_NOT_CONFIGURED` | That role's secret (`API_KEY`, `ATTESTOR_KEY`, `ADMIN_KEY`) is not set on the Worker. |
+| 503 `ENCRYPTION_NOT_CONFIGURED` | Set `ENCRYPTION_KEY` before adding AI provider keys. |
+| 429 `QUOTA_EXCEEDED` | Sandbox daily quota reached (resets 00:00 UTC). Raise it with a PATCH on the developer. |
+| 5xx everywhere, late in the day | D1 free daily limit reached (section 6). |
+| Old behavior after a commit | The build failed. Worker -> Deployments -> open the latest build log. |
 | `ramp-state-machine-go` red | Open the job and read the first compile error. |
-| `chain-smoke` red at "Scaffold" | Ignite flags differ by version; adjust `scripts/01-scaffold.sh` or drop the step. |
 
-## 9. What's next
-1. Run `chain-smoke` and record the block height.
-2. Get Daraja sandbox credentials (section 10).
-3. Build the Daraja sandbox adapter in TypeScript (token fetch, STK Push, STK Push query, callback route).
-4. Build `x/fiatoracle` (see `docs/BUILD.md`, Phase 3), tested through Actions.
-
-## 10. Daraja sandbox credentials
+## 9. Daraja sandbox credentials (do this last)
 
 Portal: https://developer.safaricom.co.ke
 
@@ -134,7 +141,7 @@ Portal: https://developer.safaricom.co.ke
 3. Open the app and copy the **Consumer Key** and **Consumer Secret**.
 4. Under **APIs -> M-Pesa Express** (the simulator) take the sandbox **Passkey**. The sandbox test shortcode for STK Push is `174379`.
 5. Use a Safaricom test phone number from the simulator, not a real customer number.
-6. The **callback URL must be public HTTPS**. Your Worker URL qualifies; use the tokenised path from section 7, e.g. `https://nexura-core.kaelentechnologies.workers.dev/v1/callbacks/daraja/stk/<random>`.
+6. The **callback URL must be public HTTPS**. Your Worker URL qualifies; use the tokenised path from section 7: `https://nexura-core.kaelentechnologies.workers.dev/v1/callbacks/daraja/stk/<CALLBACK_TOKEN>`.
 
 Sandbox base URL: `https://sandbox.safaricom.co.ke`. Flow:
 
@@ -144,7 +151,7 @@ Sandbox base URL: `https://sandbox.safaricom.co.ke`. Flow:
 4. `POST /mpesa/stkpushquery/v1/query` to confirm the final status.
 
 Store the credentials as Worker secrets (**Settings -> Variables and Secrets**):
-`DARAJA_CONSUMER_KEY`, `DARAJA_CONSUMER_SECRET`, `DARAJA_PASSKEY`, `DARAJA_SHORTCODE`, `DARAJA_CALLBACK_TOKEN`.
+`DARAJA_CONSUMER_KEY`, `DARAJA_CONSUMER_SECRET`, `DARAJA_PASSKEY`, `DARAJA_SHORTCODE` (the callback secret is the `CALLBACK_TOKEN` you already set).
 Never paste them into the repo, an issue, or a chat.
 
 Going live later means different credentials, `https://api.safaricom.co.ke`, a real shortcode and a

@@ -25,6 +25,9 @@ export function createStore(paramOverrides = {}) {
     intents: new Map(),
     seq: 0,
     seenCallbacks: new Set(),
+    callbackLog: [], // Daraja callbacks live apart from the event log, so a flood cannot erase real events
+    callbackHits: [],
+    requestIds: new Map(),
     events: [],
   };
 }
@@ -52,13 +55,18 @@ export function ledger(store) {
 }
 
 export function setParams(store, patch = {}) {
-  for (const k of ['reserve', 'safetyBps']) {
+  if (patch === null || typeof patch !== 'object' || Array.isArray(patch)) throw new EngineError('INVALID_PARAM', 'params must be a JSON object');
+  const limits = { reserve: Number.MAX_SAFE_INTEGER, safetyBps: 10_000 }; // safetyBps above 100% would remove the mint cap
+  for (const k of Object.keys(limits)) {
     if (patch[k] !== undefined) {
-      if (!Number.isSafeInteger(patch[k]) || patch[k] < 0) throw new EngineError('INVALID_PARAM', `${k} must be a non-negative integer`);
+      if (!Number.isSafeInteger(patch[k]) || patch[k] < 0 || patch[k] > limits[k]) throw new EngineError('INVALID_PARAM', `${k} must be an integer from 0 to ${limits[k]}`);
       store.params[k] = patch[k];
     }
   }
-  if (patch.mintingPaused !== undefined) store.params.mintingPaused = Boolean(patch.mintingPaused);
+  if (patch.mintingPaused !== undefined) {
+    if (typeof patch.mintingPaused !== 'boolean') throw new EngineError('INVALID_PARAM', 'mintingPaused must be true or false (a real boolean)');
+    store.params.mintingPaused = patch.mintingPaused;
+  }
   emit(store, 'params_updated', { params: store.params });
   return store.params;
 }
@@ -81,7 +89,19 @@ export function getIntent(store, id) {
   return i;
 }
 
-export function createIntent(store, { kind, owner = 'demo-user', amount } = {}) {
+const MAX_REMEMBERED = 10_000;
+const remember = (map, key, value) => { map.set(key, value); if (map.size > MAX_REMEMBERED) map.delete(map.keys().next().value); };
+
+// request_id makes creation idempotent: a retry returns the same intent instead of locking funds twice.
+export function createIntent(store, { kind, owner = 'demo-user', amount, request_id } = {}) {
+  if (request_id !== undefined && (typeof request_id !== 'string' || !request_id || request_id.length > 100)) throw new EngineError('INVALID_REQUEST_ID', 'request_id must be a string up to 100 chars');
+  const fingerprint = `${kind}|${owner}|${amount}`;
+  const rid = request_id === undefined ? null : `${owner}|${request_id}`;
+  if (rid && store.requestIds?.has(rid)) {
+    const prior = store.requestIds.get(rid);
+    if (prior.fingerprint !== fingerprint) throw new EngineError('IDEMPOTENCY_MISMATCH', 'this request_id was already used with different parameters', 422);
+    return { ...view(store.intents.get(prior.id)), replayed: true };
+  }
   if (kind !== Kind.ON_RAMP && kind !== Kind.OFF_RAMP) throw new EngineError('INVALID_KIND', 'kind must be "on_ramp" or "off_ramp"');
   if (!Number.isSafeInteger(amount) || amount <= 0) throw new EngineError('INVALID_AMOUNT', 'amount must be a positive integer (smallest unit)');
   if (typeof owner !== 'string' || !owner) throw new EngineError('INVALID_OWNER', 'owner must be a non-empty string');
@@ -94,6 +114,7 @@ export function createIntent(store, { kind, owner = 'demo-user', amount } = {}) 
   const id = `int_${++store.seq}`;
   const intent = { id, kind, owner, amount, state: State.CREATED, attestations: {}, flags: [], history: [{ event: 'CREATE', to: State.CREATED }] };
   store.intents.set(id, intent);
+  if (rid) { store.requestIds ??= new Map(); remember(store.requestIds, rid, { id, fingerprint }); }
   emit(store, 'ramp_intent_created', { id, kind, amount });
   return view(intent);
 }
@@ -148,12 +169,18 @@ const ACTIONS = {
   mint: () => Event.MINTED,
   reverse: () => Event.REVERSED,
   refund: () => Event.REFUNDED,
+  quarantine: () => Event.QUARANTINE, // hold an attested deposit (for example when minting is blocked)
+  release: () => Event.RELEASE_QUARANTINE, // back to ATTESTED, then mint
+  reject: () => Event.REJECT_QUARANTINE, // refund the payer
 };
 
 export function act(store, id, action) {
   const intent = getIntent(store, id);
-  const make = ACTIONS[action];
+  const make = Object.hasOwn(ACTIONS, action) ? ACTIONS[action] : null;
   if (!make) throw new EngineError('UNKNOWN_ACTION', `action must be one of: ${Object.keys(ACTIONS).join(', ')}`, 404);
+  if (action === 'expire' && Object.keys(intent.attestations).length > 0) {
+    throw new EngineError('ATTESTATION_IN_PROGRESS', 'an attestor has already reported funds for this intent; resolve the attestation round before expiring', 409);
+  }
   apply(store, intent, make(intent));
   return view(intent);
 }
@@ -164,7 +191,6 @@ function validateAttestation(intent, outcome, amount) {
   if (intent.kind === Kind.ON_RAMP) {
     if (intent.state !== State.AWAITING_FIAT) throw new EngineError('INVALID_STATE', `cannot attest an on-ramp in state ${intent.state}`, 409);
     if (outcome !== 'confirmed') throw new EngineError('INVALID_OUTCOME', 'on-ramp legs resolve by "confirmed" or by expiry', 400);
-    if (amount > intent.amount) throw new EngineError('AMOUNT_EXCEEDS_INTENT', `received ${amount} exceeds intent amount ${intent.amount}`, 409);
   } else {
     if (intent.state !== State.PAYOUT_PENDING && intent.state !== State.AMBIGUOUS) {
       throw new EngineError('INVALID_STATE', `cannot attest an off-ramp in state ${intent.state}`, 409);
@@ -180,6 +206,11 @@ function resolve(store, intent, outcome, amount) {
   const out = { mintBlocked: null };
   if (intent.kind === Kind.ON_RAMP) {
     if (amount < intent.amount) { apply(store, intent, Event.UNDERPAID); return out; }
+    if (amount > intent.amount) { // overpayment: mint only what was asked for, record the excess so it can be refunded
+      intent.excess = amount - intent.amount;
+      intent.flags.push('overpaid');
+      emit(store, 'overpayment_recorded', { id: intent.id, excess: intent.excess });
+    }
     apply(store, intent, Event.FIAT_CONFIRMED); // attestation alone never mints...
     try { apply(store, intent, Event.MINTED); } // ...minting is a separate, cap-checked step
     catch (e) {
@@ -227,6 +258,17 @@ export function attest(store, id, { attestor, outcome, amount } = {}) {
   if (!entries.every((e) => e.outcome === first.outcome && e.amount === first.amount)) {
     if (!intent.flags.includes('disputed')) intent.flags.push('disputed');
     emit(store, 'attestation_disputed', { id });
+    if (intent.kind === Kind.ON_RAMP) { // hold the deposit for review: it can no longer expire
+      apply(store, intent, Event.QUARANTINE);
+      return { thresholdReached: false, disputed: true, escalatedTo: intent.state, intent: view(intent) };
+    }
+    if (intent.state === State.PAYOUT_PENDING) { // money may be in flight: escalate to the existing resolution path
+      apply(store, intent, Event.PAYOUT_AMBIGUOUS);
+      return { thresholdReached: false, disputed: true, escalatedTo: intent.state, intent: view(intent) };
+    }
+    intent.attestations = {}; // still ambiguous: start a fresh resolution round
+    intent.disputeRounds = (intent.disputeRounds ?? 0) + 1;
+    emit(store, 'attestation_round_reset', { id, rounds: intent.disputeRounds });
     return { thresholdReached: false, disputed: true, intent: view(intent) };
   }
   const res = resolve(store, intent, first.outcome, first.amount);

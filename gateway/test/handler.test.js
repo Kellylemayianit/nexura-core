@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { handle, createStore } from '../src/handler.js';
 
 const call = (path, { method = 'GET', body, headers = {}, store, opts } = {}) =>
-  handle(new Request(`https://x.test${path}`, { method, headers: { 'content-type': 'application/json', ...headers }, body: body ? JSON.stringify(body) : undefined }), store ?? createStore(), opts);
+  handle(new Request(`https://x.test${path}`, { method, headers: { 'content-type': 'application/json', ...headers }, body: body ? JSON.stringify(body) : undefined }), store ?? createStore(), opts ?? { open: true });
 
 test('health and root are open', async () => {
   assert.equal((await call('/')).status, 200);
@@ -51,24 +51,113 @@ test('off-ramp without balance is rejected with 409', async () => {
   assert.equal((await r.json()).error.code, 'INSUFFICIENT_BALANCE');
 });
 
-test('API key is enforced when set, callbacks stay open', async () => {
+test('user key is enforced and accepted in a header only, never in the URL', async () => {
   const opts = { apiKey: 'secret' };
   assert.equal((await call('/v1/fsm', { opts })).status, 401);
   assert.equal((await call('/v1/fsm', { opts, headers: { 'x-api-key': 'secret' } })).status, 200);
-  assert.equal((await call('/v1/fsm?key=secret', { opts })).status, 200);
+  assert.equal((await call('/v1/fsm', { opts, headers: { authorization: 'Bearer secret' } })).status, 200);
+  assert.equal((await call('/v1/fsm?key=secret', { opts })).status, 401);
+});
+
+test('with no keys configured the ramp routes fail closed (503), not open', async () => {
+  const r = await call('/v1/fsm', { opts: {} });
+  assert.equal(r.status, 503);
+  assert.equal((await r.json()).error.code, 'ROLE_NOT_CONFIGURED');
+});
+
+test('three roles, three keys: a user key cannot attest, mint or change params', async () => {
+  const opts = { apiKey: 'u', attestorKey: 't', adminKey: 'a' };
+  const store = createStore();
+  const as = (key, header) => ({ [header]: key });
+  const post = (path, body, headers) => call(path, { method: 'POST', body, headers, store, opts });
+  assert.equal((await post('/v1/faucet', { owner: 'x', amount: 100 }, as('u', 'x-api-key'))).status, 401);
+  assert.equal((await post('/v1/faucet', { owner: 'x', amount: 100 }, as('a', 'x-admin-key'))).status, 200);
+  const i = await (await post('/v1/intents', { kind: 'on_ramp', owner: 'x', amount: 50 }, as('u', 'x-api-key'))).json();
+  assert.equal((await post(`/v1/intents/${i.id}/start`, undefined, as('u', 'x-api-key'))).status, 200);
+  assert.equal((await post(`/v1/intents/${i.id}/attest`, { attestor: 'A', outcome: 'confirmed' }, as('u', 'x-api-key'))).status, 401);
+  assert.equal((await post(`/v1/intents/${i.id}/attest`, { attestor: 'A', outcome: 'confirmed' }, as('t', 'x-attestor-key'))).status, 200);
+  assert.equal((await post(`/v1/intents/${i.id}/expire`, undefined, as('u', 'x-api-key'))).status, 401);
+  assert.equal((await post('/v1/admin/params', { safetyBps: 5000 }, as('u', 'x-api-key'))).status, 401);
+  assert.equal((await post('/v1/admin/params', { safetyBps: 5000 }, as('a', 'x-admin-key'))).status, 200);
+});
+
+test('Daraja callback: disabled without a token, 404 on a wrong token, accepted on the right one', async () => {
   const cb = { Body: { stkCallback: { CheckoutRequestID: 'ws_CO_1', ResultCode: 0, CallbackMetadata: { Item: [{ Name: 'Amount', Value: 10 }] } } } };
-  assert.equal((await call('/v1/callbacks/daraja/stk', { method: 'POST', body: cb, opts })).status, 200);
+  const post = (path, opts, store) => call(path, { method: 'POST', body: cb, opts, store });
+  assert.equal((await post('/v1/callbacks/daraja/stk/abc', { apiKey: 'u' })).status, 503);
+  assert.equal((await post('/v1/callbacks/daraja/stk', { callbackToken: 'abc', apiKey: 'u' })).status, 401); // the old token-less path is gone
+  assert.equal((await post('/v1/callbacks/daraja/stk/wrong', { callbackToken: 'abc', apiKey: 'u' })).status, 404);
+  assert.equal((await post('/v1/callbacks/daraja/stk/abc', { callbackToken: 'abc', apiKey: 'u' })).status, 200);
 });
 
 test('duplicate Daraja callback is detected, not re-processed', async () => {
   const store = createStore();
+  const opts = { apiKey: 'u', callbackToken: 'tok' };
   const cb = { Body: { stkCallback: { CheckoutRequestID: 'ws_CO_9', ResultCode: 0 } } };
-  await call('/v1/callbacks/daraja/stk', { method: 'POST', body: cb, store });
-  await call('/v1/callbacks/daraja/stk', { method: 'POST', body: cb, store });
-  const ev = (await (await call('/v1/events', { store })).json()).events.filter((e) => e.type === 'daraja_callback_received');
-  assert.equal(ev.length, 2);
-  assert.equal(ev[0].duplicate, false);
-  assert.equal(ev[1].duplicate, true);
+  await call('/v1/callbacks/daraja/stk/tok', { method: 'POST', body: cb, store, opts });
+  await call('/v1/callbacks/daraja/stk/tok', { method: 'POST', body: cb, store, opts });
+  const list = (await (await call('/v1/callbacks', { store, opts, headers: { 'x-api-key': 'u' } })).json()).callbacks;
+  assert.equal(list.length, 2);
+  assert.equal(list[0].duplicate, false);
+  assert.equal(list[1].duplicate, true);
+});
+
+test('a callback flood cannot erase real events, and is rate limited', async () => {
+  const store = createStore();
+  const opts = { apiKey: 'u', callbackToken: 'tok', adminKey: 'a' };
+  await call('/v1/intents', { method: 'POST', body: { kind: 'on_ramp', owner: 'x', amount: 5 }, store, opts, headers: { 'x-api-key': 'u' } });
+  const codes = [];
+  for (let n = 0; n < 250; n++) {
+    codes.push((await call('/v1/callbacks/daraja/stk/tok', { method: 'POST', body: { Body: { stkCallback: { CheckoutRequestID: `fake${n}`, ResultCode: 0 } } }, store, opts })).status);
+  }
+  assert.equal(codes.filter((c) => c === 200).length, 120);
+  assert.ok(codes.includes(429));
+  const events = (await (await call('/v1/events', { store, opts, headers: { 'x-api-key': 'u' } })).json()).events;
+  assert.ok(events.some((e) => e.type === 'ramp_intent_created'), 'the real event is still there');
+});
+
+test('hostile input gets clean 4xx answers and never leaks internals', async () => {
+  const store = createStore();
+  const hit = (path, init = {}) => call(path, { ...init, store });
+  const nul = await hit('/v1/intents', { method: 'POST', body: null, headers: {} });
+  const raw = (path, text) => handle(new Request(`https://x.test${path}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: text }), store, { open: true });
+  for (const bad of ['null', '[]', '"x"', '{nope']) {
+    const r = await raw('/v1/intents', bad);
+    assert.equal(r.status, 400, bad);
+    assert.equal((await r.json()).error.code, 'BAD_JSON');
+  }
+  const i = await (await hit('/v1/intents', { method: 'POST', body: { kind: 'on_ramp', owner: 'x', amount: 5 } })).json();
+  for (const action of ['__proto__', 'constructor', 'toString', 'hasOwnProperty']) {
+    const r = await hit(`/v1/intents/${i.id}/${action}`, { method: 'POST' });
+    assert.equal(r.status, 404, action);
+    const text = await r.text();
+    assert.ok(!/is not a function|\[object/.test(text), `${action} leaks no internals`);
+  }
+  assert.ok(nul.status === 400 || nul.status === 201); // body-less create is a validation error, not a crash
+});
+
+test('params: safetyBps is capped at 10000 and mintingPaused must be a real boolean', async () => {
+  const store = createStore();
+  const set = (body) => call('/v1/admin/params', { method: 'POST', body, store });
+  assert.equal((await set({ safetyBps: 1_000_000 })).status, 400);
+  assert.equal((await set({ safetyBps: 10_000 })).status, 200);
+  const r = await set({ mintingPaused: 'false' });
+  assert.equal(r.status, 400);
+  assert.equal((await set({ mintingPaused: true })).status, 200);
+  assert.equal((await set({ mintingPaused: false })).status, 200);
+});
+
+test('create-intent is idempotent with request_id: a retry never locks funds twice', async () => {
+  const store = createStore();
+  await call('/v1/faucet', { method: 'POST', body: { owner: 'x', amount: 100 }, store });
+  const mk = (amount) => call('/v1/intents', { method: 'POST', body: { kind: 'off_ramp', owner: 'x', amount, request_id: 'order-1' }, store });
+  const a = await (await mk(60)).json();
+  const b = await (await mk(60)).json();
+  assert.equal(b.id, a.id);
+  assert.equal(b.replayed, true);
+  const ledger = await (await call('/v1/ledger', { store })).json();
+  assert.equal(ledger.escrow, 60);
+  assert.equal((await mk(70)).status, 422);
 });
 
 test('unknown route is a clean 404', async () => {
