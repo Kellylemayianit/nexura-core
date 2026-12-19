@@ -12,12 +12,13 @@ export const json = (data, status = 200, extraHeaders = {}) =>
     headers: { 'content-type': 'application/json', ...cors(), ...extraHeaders },
   });
 
-const MAX_BODY = 1_000_000; // 1 MB
+const MAX_BODY = 1_000_000; // 1 MB default
+export const AI_BODY_MAX = 4_000_000; // AI calls may carry base64 images
 
 // Strict JSON body reader for the product APIs: empty body = {}, bad JSON = 400.
-export async function readJson(request) {
+export async function readJson(request, { max = MAX_BODY } = {}) {
   const text = await request.text();
-  if (text.length > MAX_BODY) throw new ApiError(413, 'BODY_TOO_LARGE', 'request body is limited to 1 MB');
+  if (text.length > max) throw new ApiError(413, 'BODY_TOO_LARGE', `request body is limited to ${Math.round(max / 1_000_000)} MB`);
   if (!text.trim()) return {};
   let v;
   try { v = JSON.parse(text); } catch { throw new ApiError(400, 'BAD_JSON', 'request body must be valid JSON'); }

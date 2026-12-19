@@ -1,7 +1,7 @@
 // Router for the platform APIs: admin, developer self-service, and the product APIs.
 // Returns a Response, or null when the path is not a platform path.
 import { ApiError } from './errors.js';
-import { json, readJson } from './http.js';
+import { json, readJson, AI_BODY_MAX } from './http.js';
 import { safeEqual } from './crypto.js';
 import * as spine from './spine.js';
 import * as ai from './aigateway.js';
@@ -44,8 +44,19 @@ async function admin(request, path, method, url, ctx) {
   throw new ApiError(404, 'NOT_FOUND', `no route for ${method} ${path}`);
 }
 
+// Errors on the OpenAI-compatible endpoint use OpenAI's error shape so SDKs can parse them.
+const openaiType = (s) => (s === 401 ? 'authentication_error' : s === 403 ? 'permission_error' : s === 404 ? 'not_found_error' : s === 429 ? 'rate_limit_error' : s >= 500 ? 'api_error' : 'invalid_request_error');
+async function asOpenAI(fn) {
+  try { return await fn(); } catch (e) {
+    if (!(e instanceof ApiError)) throw e;
+    return json({ error: { message: e.message, type: openaiType(e.status), param: null, code: e.code.toLowerCase(), ...(e.extra ? { details: e.extra } : {}) } }, e.status);
+  }
+}
+
 async function aiRoutes(request, path, method, url, ctx, auth) {
-  if (method === 'POST' && path === '/v1/ai/chat') return json(await ai.chat(ctx, auth, await readJson(request)));
+  if (method === 'POST' && path === '/v1/ai/chat/completions') return asOpenAI(async () => ai.completions(ctx, auth, await readJson(request, { max: AI_BODY_MAX })));
+  if (method === 'GET' && path === '/v1/ai/models') return json(await ai.models(ctx, auth));
+  if (method === 'POST' && path === '/v1/ai/chat') return json(await ai.chat(ctx, auth, await readJson(request, { max: AI_BODY_MAX })));
   if (method === 'GET' && path === '/v1/ai/providers') return json({ providers: await ai.listProviders(ctx, auth) });
   if (method === 'GET' && path === '/v1/ai/routes') return json({ routes: await ai.listRoutes(ctx, auth) });
   if (method === 'GET' && path === '/v1/ai/logs') return json({ logs: await ai.logs(ctx, auth, intParam(url, 'limit', 50, 1, 200)) });
@@ -108,6 +119,7 @@ export async function platformRoute(request, { path, method, url }, ctx) {
   await ensureSchema(ctx.db);
   ctx.docs ??= new SqlKV(ctx.db, ctx.now);
   ctx.cache ??= ctx.docs;
+  ctx.waitUntil ??= (promise) => { promise.catch(() => {}); };
 
   if (isAdmin) return admin(request, path, method, url, ctx);
 

@@ -13,8 +13,9 @@ import { KVCache } from './store.js';
 const store = createStore(); // note: no random values or async work here; Workers forbids that in global scope
 
 export default {
-  fetch(request, env) {
+  fetch(request, env, executionCtx) {
     return handle(request, store, {
+      waitUntil: (promise) => executionCtx?.waitUntil(promise), // lets stream logging finish after the client has gone
       apiKey: env?.API_KEY, // unset = that role answers 503 (closed)
       db: env?.DB,
       cache: env?.NEXURA_CACHE ? new KVCache(env.NEXURA_CACHE) : undefined,

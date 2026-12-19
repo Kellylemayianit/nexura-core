@@ -8,7 +8,7 @@ Two parts:
 2. **Product APIs** (developer key required): AI gateway, loyalty ledger, recommendations, plus accounts, keys and usage.
 
 ```
-cd gateway && npm test     # 89 tests, no installs needed (Node 22)
+cd gateway && npm test     # 113 tests, no installs needed (Node 22)
 ```
 
 ## Access model
@@ -27,20 +27,62 @@ cd gateway && npm test     # 89 tests, no installs needed (Node 22)
 
 ## AI gateway
 
-Bring your own provider keys. Nexura stores them encrypted and routes calls.
+Bring your own provider keys; Nexura authenticates, routes, limits, caches and logs. It never inspects what a call is for.
+Two entry points share one engine, one log chain and one meter:
 
 ```
-PUT  /v1/ai/providers/:name   {type: "openai"|"anthropic", api_key, models: [...], base_url?}
-PUT  /v1/ai/routes/:name      {targets: [{provider, model}, ...], cache_ttl?: seconds}
-POST /v1/ai/chat              {messages, route?: "default", provider?, model?, temperature?, max_tokens?, cache?: bool}
-GET  /v1/ai/logs?limit=50     GET /v1/ai/logs/verify     GET /v1/ai/logs/head
+POST /v1/ai/chat/completions   OpenAI chat format, streaming or not. Any OpenAI SDK works: set baseURL to https://HOST/v1/ai
+POST /v1/ai/chat               Nexura envelope {messages, route?, provider?, model?, cache?} (unchanged; now also takes tools and parts)
+GET  /v1/ai/models             OpenAI-style model list + providers, their models, and the routes that use them (no secrets)
+PUT|GET|DELETE /v1/ai/providers/:name    {type: "openai"|"anthropic", api_key, models: [...], base_url?}
+PUT|GET|DELETE /v1/ai/routes/:name       {targets: [{provider, model}, ...], cache_ttl?}
+GET  /v1/ai/logs[/verify|/head]
 ```
 
-- `type: "openai"` works with any OpenAI-compatible API (set `base_url`, https only).
-- A route is an ordered fallback list: 429, 5xx, timeouts and auth errors move to the next target; a 400 stops (retrying cannot help).
-- Sandbox needs no provider: the built-in `mock` provider answers, so you can try the API with no keys.
-- Every call is appended to a hash-chained log holding hashes, latency, tokens and provider, **never prompts or answers**. `verify` re-checks the chain; `head` is the hash to publish or later anchor on-chain.
-- Not supported yet: streaming.
+```js
+import OpenAI from "openai";
+const client = new OpenAI({ apiKey: "nx_live_...", baseURL: "https://HOST/v1/ai" });
+const stream = await client.chat.completions.create({ model: "my-route", messages, tools, stream: true });
+```
+
+**What `model` means** on `/chat/completions`: a route name, or `provider/model` (split at the first slash, so
+`openrouter/meta-llama/llama-3` works), or `default`. Anything else is a 404 `model_not_found` in OpenAI's error shape.
+In sandbox, `mock-1` (or any `mock...`) uses the built-in mock provider, which also supports tools and streaming.
+
+**Passed through:** `tools`, `tool_choice`, `parallel_tool_calls`, `response_format` (`json_object`, `json_schema`),
+`temperature`, `top_p`, `max_tokens`, `stop`, `seed`, `presence_penalty`, `frequency_penalty`; message roles
+`system`, `developer`, `user`, `assistant` (with `tool_calls`) and `tool`; content as a string or parts
+(`text`, `image_url` with an https URL or a base64 data URL). `n` must be 1. Other part types are rejected with a 400.
+
+**Anthropic provider type:** requests and responses are translated both ways (system and developer messages become
+`system`; tool calls and results become `tool_use`/`tool_result`; images become image blocks; `stop_reason` becomes
+`finish_reason`). Anthropic has no native JSON mode here, so `response_format` is sent as an instruction to the model.
+
+**Streaming (`stream: true`):**
+- Fallback to the next target happens only **before the first chunk** is ready (HTTP error, timeout, empty stream, or
+  an error event first). After that the target is committed; if it fails, the client gets an `error` event, never a
+  silent switch to another model.
+- The call is logged and metered **once, after the stream ends**, using the provider's final usage chunk (estimated, and
+  marked `usage_source: "estimated"`, when the provider sends none). If the client disconnects, the upstream request is
+  cancelled and the call is still logged (`status: "client_closed"`) and metered for what was produced.
+- The usage chunk is forwarded to the client only if it sends `stream_options: {include_usage: true}`.
+- Streams are not cached. Limits: 30 s to the first chunk, 60 s of silence between chunks.
+
+**Limits:** request body 4 MB on the AI endpoints (base64 images fit), message text 200,000 characters, 200 messages,
+128 tools. Responses carry `x-nexura-call-id`, `x-nexura-route`, `x-nexura-provider` headers.
+
+**Errors:** `/chat/completions` returns OpenAI's `{error: {message, type, param, code}}`; the rest of the API returns
+Nexura's `{error: {code, message}}`. Fallback rules are unchanged: 429, 5xx, timeouts, 401/403/404 try the next
+target; a 400 stops.
+
+**Log:** hashes only (request, response, usage, latency, provider). Never prompts, answers, tool names or arguments.
+Verify with `GET /v1/ai/logs/verify`.
+
+Re-run the SDK check yourself: `cd gateway && npm install --no-save openai && node scripts/sdk-conformance.mjs`.
+
+**Free plan note:** a Worker on the free plan has a small CPU allowance per request (10 ms). Streaming is mostly waiting,
+which is free, but parsing large JSON bodies (several MB of images) or very long streams uses CPU. Not measured on a real
+deployment yet; if you see CPU errors, the Workers Paid plan lifts the limit.
 
 ## Loyalty ledger
 

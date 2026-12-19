@@ -9,11 +9,15 @@ import { ApiError } from './errors.js';
 import { sha256Hex, stableStringify, randomToken, encryptSecret, decryptSecret } from './crypto.js';
 import * as hashlog from './hashlog.js';
 import { meterUnits } from './spine.js';
+import { json, cors } from './http.js';
+import { SseParser, sseData, SSE_DONE, readWithTimeout } from './aistream.js';
+import {
+  validateRequest, semantic, textOf, openaiBody, fromOpenAIResponse, toAnthropicRequest, fromAnthropicResponse,
+  OpenAIStream, AnthropicStream, Accumulator, usageChunk, toOpenAIResponse,
+} from './aiformat.js';
 
 const NAME = /^[a-z0-9][a-z0-9_-]{0,39}$/;
-const ROLES = ['system', 'user', 'assistant'];
 const MAX_PROVIDERS = 10;
-const MAX_CHARS = 200_000;
 const MOCK = { name: 'mock', type: 'mock', models: ['mock-1'] };
 
 const scope = (auth) => `ai:${auth.tenant}`;
@@ -119,101 +123,137 @@ async function resolveTargets(ctx, auth, body) {
   throw new ApiError(400, 'NO_PROVIDER', 'no providers configured; add one with PUT /v1/ai/providers/:name');
 }
 
-function validateChat(body) {
-  const { messages, temperature, max_tokens } = body;
-  if (!Array.isArray(messages) || !messages.length || messages.length > 100) throw new ApiError(400, 'BAD_REQUEST', 'messages must be a list of 1 to 100 items');
-  let chars = 0;
-  for (const m of messages) {
-    if (!m || !ROLES.includes(m.role) || typeof m.content !== 'string') throw new ApiError(400, 'BAD_REQUEST', 'each message needs role (system|user|assistant) and string content');
-    chars += m.content.length;
-  }
-  if (chars > MAX_CHARS) throw new ApiError(413, 'BODY_TOO_LARGE', `messages are limited to ${MAX_CHARS} characters in total`);
-  if (temperature !== undefined && (typeof temperature !== 'number' || temperature < 0 || temperature > 2)) throw new ApiError(400, 'BAD_REQUEST', 'temperature must be a number from 0 to 2');
-  if (max_tokens !== undefined && (!Number.isInteger(max_tokens) || max_tokens < 1 || max_tokens > 100_000)) throw new ApiError(400, 'BAD_REQUEST', 'max_tokens must be an integer from 1 to 100000');
-}
+// ---------------------------------------------------------------------------------------------
+// Engine shared by POST /v1/ai/chat (Nexura envelope) and POST /v1/ai/chat/completions (OpenAI format).
+// Internally everything is the OpenAI chat shape. Nexura never inspects what a call is for.
+// ---------------------------------------------------------------------------------------------
 
 const clip = (s) => String(s).slice(0, 200);
-const textOf = (c) => (Array.isArray(c) ? c.map((p) => (typeof p === 'string' ? p : p?.text ?? '')).join('') : c ?? '');
+const STREAM_IDLE_MS = 60_000; // longest silence allowed between two chunks of a stream
+const estimateTokens = (chars) => Math.ceil(chars / 4);
+const charsOf = (messages) => messages.reduce((n, m) => n + textOf(m.content).length + (m.tool_calls ?? []).reduce((k, t) => k + t.function.arguments.length, 0), 0);
+const hashOfResponse = (message) => sha256Hex(message.tool_calls?.length ? stableStringify({ content: message.content, tool_calls: message.tool_calls }) : message.content ?? '');
+const zeroUsage = { input_tokens: 0, output_tokens: 0 };
 
-async function callProvider(ctx, p, secret, { model, messages, temperature, max_tokens }) {
-  if (p.type === 'mock') {
-    const last = [...messages].reverse().find((m) => m.role === 'user')?.content ?? '';
-    const content = `[mock:${model}] You said: ${last.slice(0, 200)}`;
-    return { content, finish_reason: 'stop', usage: { input_tokens: messages.reduce((n, m) => n + m.content.split(/\s+/).length, 0), output_tokens: content.split(/\s+/).length } };
+// ----- built-in mock provider (sandbox): deterministic, supports tools and streaming -----
+function mockResult(req, model) {
+  const last = [...req.messages].reverse().find((m) => m.role === 'user');
+  const said = last ? textOf(last.content) || '[image]' : '';
+  const afterTool = req.messages[req.messages.length - 1]?.role === 'tool';
+  const forced = req.tools?.length && !afterTool && (req.tool_choice === 'required' || typeof req.tool_choice === 'object');
+  const inTok = req.messages.reduce((n, m) => n + textOf(m.content).split(/\s+/).filter(Boolean).length, 0);
+  if (forced) {
+    const name = typeof req.tool_choice === 'object' ? req.tool_choice.function.name : req.tools[0].function.name;
+    const message = { role: 'assistant', content: null, tool_calls: [{ id: 'call_mock_1', type: 'function', function: { name, arguments: '{}' } }] };
+    return { message, finish_reason: 'tool_calls', usage: { input_tokens: inTok, output_tokens: 3 } };
   }
+  const content = `[mock:${model}] You said: ${said.slice(0, 200)}`;
+  return { message: { role: 'assistant', content }, finish_reason: 'stop', usage: { input_tokens: inTok, output_tokens: content.split(/\s+/).length } };
+}
+
+function mockStream(req, model) {
+  const r = mockResult(req, model);
+  const id = 'chatcmpl-mock';
+  const mk = (delta, finish = null) => ({ id, object: 'chat.completion.chunk', created: Math.floor(Date.now() / 1000), model, choices: [{ index: 0, delta, finish_reason: finish }] });
+  const events = [mk({ role: 'assistant', content: '' })];
+  if (r.message.tool_calls) events.push(mk({ tool_calls: [{ index: 0, id: r.message.tool_calls[0].id, type: 'function', function: { name: r.message.tool_calls[0].function.name, arguments: '' } }] }), mk({ tool_calls: [{ index: 0, function: { arguments: r.message.tool_calls[0].function.arguments } }] }));
+  else for (const w of r.message.content.split(/(?<= )/)) events.push(mk({ content: w }));
+  events.push(mk({}, r.finish_reason), { id, object: 'chat.completion.chunk', created: 0, model, choices: [], usage: { prompt_tokens: r.usage.input_tokens, completion_tokens: r.usage.output_tokens, total_tokens: r.usage.input_tokens + r.usage.output_tokens } });
+  const body = new ReadableStream({
+    async start(c) { for (const e of events) { c.enqueue(sseData(e)); await Promise.resolve(); } c.enqueue(SSE_DONE); c.close(); },
+  });
+  return new Response(body, { status: 200 });
+}
+
+// ----- upstream request for a real provider -----
+function upstream(p, secret, model, req, stream) {
+  if (p.type === 'openai') {
+    return { url: `${p.base_url ?? 'https://api.openai.com/v1'}/chat/completions`, headers: { 'content-type': 'application/json', authorization: `Bearer ${secret}` }, body: openaiBody(req, model, { stream }) };
+  }
+  return { url: 'https://api.anthropic.com/v1/messages', headers: { 'content-type': 'application/json', 'x-api-key': secret, 'anthropic-version': '2023-06-01' }, body: toAnthropicRequest(req, model, { stream }) };
+}
+
+async function callProvider(ctx, p, secret, { model, req }) {
+  if (p.type === 'mock') return mockResult(req, model);
   const ctl = new AbortController();
   const timer = setTimeout(() => ctl.abort(), ctx.timeoutMs ?? 30_000);
   try {
-    let res;
-    if (p.type === 'openai') {
-      res = await ctx.fetch(`${p.base_url ?? 'https://api.openai.com/v1'}/chat/completions`, {
-        method: 'POST', signal: ctl.signal,
-        headers: { 'content-type': 'application/json', authorization: `Bearer ${secret}` },
-        body: JSON.stringify({ model, messages, ...(temperature !== undefined && { temperature }), ...(max_tokens && { max_tokens }) }),
-      });
-    } else {
-      res = await ctx.fetch('https://api.anthropic.com/v1/messages', {
-        method: 'POST', signal: ctl.signal,
-        headers: { 'content-type': 'application/json', 'x-api-key': secret, 'anthropic-version': '2023-06-01' },
-        body: JSON.stringify({
-          model, max_tokens: max_tokens ?? 1024,
-          ...(temperature !== undefined && { temperature }),
-          system: messages.filter((m) => m.role === 'system').map((m) => m.content).join('\n') || undefined,
-          messages: messages.filter((m) => m.role !== 'system'),
-        }),
-      });
-    }
+    const u = upstream(p, secret, model, req, false);
+    const res = await ctx.fetch(u.url, { method: 'POST', signal: ctl.signal, headers: u.headers, body: JSON.stringify(u.body) });
     if (!res.ok) { await res.text().catch(() => ''); throw new ProviderFail('http', res.status, `provider returned HTTP ${res.status}`); }
-    const j = await res.json();
-    if (p.type === 'openai') {
-      const c = j.choices?.[0];
-      if (!c) throw new ProviderFail('http', 502, 'malformed provider response');
-      return { content: String(textOf(c.message?.content)), finish_reason: c.finish_reason ?? null, usage: { input_tokens: j.usage?.prompt_tokens ?? 0, output_tokens: j.usage?.completion_tokens ?? 0 } };
-    }
-    if (!Array.isArray(j.content)) throw new ProviderFail('http', 502, 'malformed provider response');
-    return { content: j.content.filter((b) => b.type === 'text').map((b) => b.text).join(''), finish_reason: j.stop_reason ?? null, usage: { input_tokens: j.usage?.input_tokens ?? 0, output_tokens: j.usage?.output_tokens ?? 0 } };
+    const r = (p.type === 'openai' ? fromOpenAIResponse : fromAnthropicResponse)(await res.json());
+    if (!r) throw new ProviderFail('http', 502, 'malformed provider response');
+    return r;
   } catch (e) {
     if (e instanceof ProviderFail) throw e;
+    if (e instanceof ApiError) throw e;
     throw new ProviderFail(e?.name === 'AbortError' ? 'timeout' : 'network', 0, clip(e?.message ?? e));
   } finally {
     clearTimeout(timer);
   }
 }
 
-export async function chat(ctx, auth, body) {
-  validateChat(body);
-  const { messages, temperature, max_tokens } = body;
-  const { routeName, targets, cacheTtl } = await resolveTargets(ctx, auth, body);
-  const t0 = ctx.now();
-  const callId = `call_${randomToken(9)}`;
-  const requestHash = await sha256Hex(stableStringify({ messages, temperature, max_tokens }));
-  const ttl = body.cache === false ? 0 : body.cache === true ? cacheTtl || 3600 : cacheTtl;
-  const cacheKey = `ai:cache:${auth.tenant}:${await sha256Hex(stableStringify({ routeName, targets, messages, temperature, max_tokens }))}`;
-
-  if (ttl > 0) {
-    const hit = await cacheGet(ctx, cacheKey);
-    if (hit) {
-      const entry = await hashlog.append(ctx.db, scope(auth), { call_id: callId, route: routeName, provider: hit.provider, model: hit.model, cached: true, status: 'ok', latency_ms: ctx.now() - t0, usage: { input_tokens: 0, output_tokens: 0 }, request_hash: requestHash, response_hash: await sha256Hex(hit.content), attempts: 0 }, ctx.now);
-      return { id: callId, route: routeName, ...hit, usage: { input_tokens: 0, output_tokens: 0 }, cached: true, latency_ms: ctx.now() - t0, attempts: [], log: { seq: entry.seq, hash: entry.hash } };
+// Open an upstream stream and read until the first translated chunk exists. Anything that goes wrong
+// before that is a normal failure (the caller may fall back to the next target).
+async function openStream(ctx, p, secret, { model, req, ac }) {
+  const ttfb = ctx.timeoutMs ?? 30_000;
+  const timer = setTimeout(() => ac.abort(), ttfb);
+  try {
+    let res;
+    if (p.type === 'mock') res = mockStream(req, model);
+    else {
+      const u = upstream(p, secret, model, req, true);
+      res = await ctx.fetch(u.url, { method: 'POST', signal: ac.signal, headers: u.headers, body: JSON.stringify(u.body) });
+      if (!res.ok) { await res.text().catch(() => ''); throw new ProviderFail('http', res.status, `provider returned HTTP ${res.status}`); }
     }
+    if (!res.body) throw new ProviderFail('network', 0, 'provider sent no body');
+    const reader = res.body.getReader();
+    const dec = new TextDecoder();
+    const parser = new SseParser();
+    const translator = p.type === 'anthropic' ? new AnthropicStream(model) : new OpenAIStream();
+    const first = [];
+    try {
+      while (!first.length) {
+        const r = await readWithTimeout(reader, ttfb);
+        if (r.done) { for (const ev of parser.flush()) first.push(...translator.feed(ev)); break; }
+        for (const ev of parser.push(dec.decode(r.value, { stream: true }))) first.push(...translator.feed(ev));
+      }
+    } catch (e) {
+      reader.cancel().catch(() => {});
+      if (e?.upstream) throw new ProviderFail('http', 502, 'provider reported an error before streaming');
+      throw e;
+    }
+    if (!first.length) { reader.cancel().catch(() => {}); throw new ProviderFail('network', 0, 'stream ended before any data'); }
+    return { reader, dec, parser, translator, first };
+  } catch (e) {
+    if (e instanceof ProviderFail) throw e;
+    throw new ProviderFail(e?.name === 'AbortError' || e?.name === 'TimeoutError' ? 'timeout' : 'network', 0, clip(e?.message ?? e));
+  } finally {
+    clearTimeout(timer);
   }
+}
 
+async function providerMap(ctx, auth) {
   const providers = new Map((await loadProviders(ctx, auth)).map((p) => [p.name, p]));
   if (auth.env === 'sandbox') providers.set('mock', MOCK);
+  return providers;
+}
+
+// Try each target in order. `attempt(p, t, secret)` does the work for one target.
+async function tryTargets(ctx, auth, targets, attempt) {
+  const providers = await providerMap(ctx, auth);
   const attempts = [];
   let rejected = null;
-
-  let success = null;
   for (const t of targets) {
     const p = providers.get(t.provider);
     if (!p) { attempts.push({ provider: t.provider, model: t.model, error: 'provider_missing' }); continue; }
     try {
       const secret = p.type === 'mock' ? null : await decryptSecret(p.secret, ctx.encryptionKey ?? '');
-      const r = await callProvider(ctx, p, secret, { model: t.model, messages, temperature, max_tokens });
+      const value = await attempt(p, t, secret);
       attempts.push({ provider: p.name, model: t.model, status: 'ok' });
-      success = { p, t, r };
-      break;
+      return { ok: { p, t, value }, attempts };
     } catch (e) {
+      if (e instanceof ApiError) throw e; // a bad request detected while translating is not a provider failure
       if (e instanceof ProviderFail) {
         attempts.push({ provider: p.name, model: t.model, error: e.kind === 'http' ? `http_${e.status}` : e.kind });
         if (!shouldFallThrough(e)) { rejected = e; break; }
@@ -222,20 +262,184 @@ export async function chat(ctx, auth, body) {
       }
     }
   }
+  return { ok: null, attempts, rejected };
+}
 
-  if (success) {
-    const { p, t, r } = success;
-    const result = { provider: p.name, model: t.model, content: r.content, finish_reason: r.finish_reason, usage: r.usage };
-    if (ttl > 0) await cachePut(ctx, cacheKey, result, ttl);
-    const latency = ctx.now() - t0;
-    const entry = await hashlog.append(ctx.db, scope(auth), { call_id: callId, route: routeName, provider: p.name, model: t.model, cached: false, status: 'ok', latency_ms: latency, usage: r.usage, request_hash: requestHash, response_hash: await sha256Hex(r.content), attempts: attempts.length }, ctx.now);
-    await meterUnits(ctx, auth, 'ai', r.usage.input_tokens + r.usage.output_tokens);
-    return { id: callId, route: routeName, ...result, cached: false, latency_ms: latency, attempts, log: { seq: entry.seq, hash: entry.hash } };
-  }
-
-  await hashlog.append(ctx.db, scope(auth), { call_id: callId, route: routeName, provider: null, model: null, cached: false, status: 'error', latency_ms: ctx.now() - t0, usage: { input_tokens: 0, output_tokens: 0 }, request_hash: requestHash, response_hash: null, attempts: attempts.length }, ctx.now);
+async function logFailure(ctx, auth, s, attempts, rejected) {
+  await hashlog.append(ctx.db, scope(auth), { call_id: s.callId, route: s.routeName, provider: null, model: null, cached: false, status: 'error', latency_ms: ctx.now() - s.t0, usage: zeroUsage, request_hash: s.requestHash, response_hash: null, attempts: attempts.length }, ctx.now);
   if (rejected) throw new ApiError(400, 'PROVIDER_REJECTED', `the provider rejected the request (HTTP ${rejected.status}); fix the request, retrying will not help`, { attempts });
   throw new ApiError(502, 'ALL_PROVIDERS_FAILED', 'every provider on this route failed', { attempts });
+}
+
+// Shared setup: validate, resolve the route, hash the request.
+async function prepare(ctx, auth, body, selector) {
+  const req = validateRequest(body);
+  const { routeName, targets, cacheTtl } = await resolveTargets(ctx, auth, selector);
+  return { req, routeName, targets, cacheTtl, t0: ctx.now(), callId: `call_${randomToken(9)}`, requestHash: await sha256Hex(stableStringify(semantic(req))), selector };
+}
+
+// Non-streaming call. Returns a plain result; the two public endpoints shape it differently.
+async function execute(ctx, auth, s, cacheOverride) {
+  const { req, routeName, targets, cacheTtl } = s;
+  const ttl = cacheOverride === false ? 0 : cacheOverride === true ? cacheTtl || 3600 : cacheTtl;
+  const cacheKey = `ai:cache:${auth.tenant}:${await sha256Hex(stableStringify({ routeName, targets, ...semantic(req) }))}`;
+
+  if (ttl > 0) {
+    const hit = await cacheGet(ctx, cacheKey);
+    if (hit) {
+      const message = hit.message ?? { role: 'assistant', content: hit.content ?? '' };
+      const entry = await hashlog.append(ctx.db, scope(auth), { call_id: s.callId, route: routeName, provider: hit.provider, model: hit.model, cached: true, status: 'ok', latency_ms: ctx.now() - s.t0, usage: zeroUsage, request_hash: s.requestHash, response_hash: await hashOfResponse(message), attempts: 0 }, ctx.now);
+      return { callId: s.callId, routeName, provider: hit.provider, model: hit.model, message, finish_reason: hit.finish_reason, usage: zeroUsage, cached: true, latency: ctx.now() - s.t0, attempts: [], log: { seq: entry.seq, hash: entry.hash } };
+    }
+  }
+
+  const { ok, attempts, rejected } = await tryTargets(ctx, auth, targets, (p, t, secret) => callProvider(ctx, p, secret, { model: t.model, req }));
+  if (!ok) return logFailure(ctx, auth, s, attempts, rejected);
+  const { p, t, value: r } = ok;
+  if (ttl > 0) await cachePut(ctx, cacheKey, { provider: p.name, model: t.model, message: r.message, finish_reason: r.finish_reason }, ttl);
+  const latency = ctx.now() - s.t0;
+  const entry = await hashlog.append(ctx.db, scope(auth), { call_id: s.callId, route: routeName, provider: p.name, model: t.model, cached: false, status: 'ok', latency_ms: latency, usage: r.usage, request_hash: s.requestHash, response_hash: await hashOfResponse(r.message), attempts: attempts.length }, ctx.now);
+  await meterUnits(ctx, auth, 'ai', r.usage.input_tokens + r.usage.output_tokens);
+  return { callId: s.callId, routeName, provider: p.name, model: t.model, message: r.message, finish_reason: r.finish_reason, usage: r.usage, cached: false, latency, attempts, log: { seq: entry.seq, hash: entry.hash } };
+}
+
+// Streaming call. Falls back to the next target only until the first chunk is ready; after that the
+// target is committed. Logging and metering happen once, after the stream ends, errors, or the client leaves.
+async function executeStream(ctx, auth, s) {
+  const { req, routeName, targets } = s;
+  const { ok, attempts, rejected } = await tryTargets(ctx, auth, targets, async (p, t, secret) => {
+    const ac = new AbortController();
+    try { return { ...(await openStream(ctx, p, secret, { model: t.model, req, ac })), ac }; } catch (e) { ac.abort(); throw e; }
+  });
+  if (!ok) return logFailure(ctx, auth, s, attempts, rejected);
+  const { p, t, value: opened } = ok;
+  const { reader, dec, parser, translator, first } = opened;
+  const upstreamAc = opened.ac;
+  const enc = new TextEncoder();
+  const acc = new Accumulator();
+  let finalized = false;
+  let closed = false; // set once the stream is over or the client has left
+
+  const finalize = async (status) => {
+    if (finalized) return;
+    finalized = true;
+    try {
+      const calls = acc.toolCalls();
+      const estOut = estimateTokens(acc.text.length + calls.reduce((n, c) => n + c.arguments.length, 0));
+      const provided = translator.usage;
+      const usage = provided ? { input_tokens: provided.input_tokens, output_tokens: Math.max(provided.output_tokens, status === 'ok' ? 0 : estOut) } : { input_tokens: estimateTokens(charsOf(req.messages)), output_tokens: estOut };
+      const message = { role: 'assistant', content: acc.text || null, ...(calls.length ? { tool_calls: calls.map((c) => ({ id: c.id, type: 'function', function: { name: c.name, arguments: c.arguments } })) } : {}) };
+      await hashlog.append(ctx.db, scope(auth), { call_id: s.callId, route: routeName, provider: p.name, model: t.model, cached: false, status, stream: true, latency_ms: ctx.now() - s.t0, usage, usage_source: provided ? 'provider' : 'estimated', request_hash: s.requestHash, response_hash: await hashOfResponse(message), attempts: attempts.length }, ctx.now);
+      await meterUnits(ctx, auth, 'ai', usage.input_tokens + usage.output_tokens);
+    } catch (e) {
+      console.error('stream finalize failed', e);
+    }
+  };
+  const later = (status) => ctx.waitUntil(finalize(status));
+
+  // Returns how many chunks were actually sent to the client.
+  const send = (controller, chunks) => {
+    let sent = 0;
+    for (const c of chunks) {
+      acc.add(c);
+      if (c.choices?.length === 0 && c.usage) { if (!req.include_usage) continue; } // usage-only chunk: forward only if the client asked
+      controller.enqueue(sseData(c));
+      sent++;
+    }
+    return sent;
+  };
+
+  const body = new ReadableStream({
+    start(controller) { send(controller, first); },
+    // A ReadableStream only calls pull() again after we enqueue something, so keep reading until we
+    // have sent at least one chunk (an upstream read can yield nothing to forward) or the stream ends.
+    async pull(controller) {
+      for (;;) {
+        if (closed) return;
+        try {
+          const r = await readWithTimeout(reader, STREAM_IDLE_MS);
+          if (closed) return; // the client left while we were waiting
+          if (r.done) {
+            const tail = parser.flush().flatMap((ev) => translator.feed(ev));
+            send(controller, [...tail, ...translator.finish()]);
+            if (req.include_usage && p.type === 'anthropic') controller.enqueue(sseData(usageChunk(acc.id ?? translator.id, t.model, translator.usage)));
+            controller.enqueue(SSE_DONE);
+            closed = true;
+            controller.close();
+            later('ok');
+            return;
+          }
+          if (send(controller, parser.push(dec.decode(r.value, { stream: true })).flatMap((ev) => translator.feed(ev))) > 0) return;
+        } catch (e) {
+          if (closed) return;
+          closed = true;
+          upstreamAc.abort();
+          reader.cancel().catch(() => {});
+          controller.enqueue(sseData({ error: { message: 'the upstream stream failed', type: 'upstream_error', code: 'stream_interrupted' } }));
+          controller.close();
+          later('error');
+          return;
+        }
+      }
+    },
+    cancel() { // the client went away: stop paying for tokens nobody will read
+      closed = true;
+      upstreamAc.abort();
+      reader.cancel().catch(() => {});
+      later('client_closed');
+    },
+  });
+  return new Response(body, { status: 200, headers: { 'content-type': 'text/event-stream; charset=utf-8', 'cache-control': 'no-cache', 'x-accel-buffering': 'no', 'x-nexura-call-id': s.callId, 'x-nexura-route': routeName, 'x-nexura-provider': p.name, ...cors() } });
+}
+
+const nexuraHeaders = (r) => ({ 'x-nexura-call-id': r.callId, 'x-nexura-route': r.routeName, 'x-nexura-provider': r.provider, 'x-nexura-cached': String(r.cached) });
+
+// POST /v1/ai/chat : Nexura envelope (unchanged contract; now also accepts tools and multi-part content).
+export async function chat(ctx, auth, body) {
+  if (body.stream === true) throw new ApiError(400, 'BAD_REQUEST', 'streaming is available on POST /v1/ai/chat/completions');
+  const s = await prepare(ctx, auth, body, body);
+  const r = await execute(ctx, auth, s, body.cache);
+  return {
+    id: r.callId, route: r.routeName, provider: r.provider, model: r.model,
+    content: r.message.content ?? '', ...(r.message.tool_calls ? { tool_calls: r.message.tool_calls } : {}),
+    finish_reason: r.finish_reason, usage: r.usage, cached: r.cached, latency_ms: r.latency, attempts: r.attempts, log: r.log,
+  };
+}
+
+// Which route or provider/model a "model" string means on the OpenAI-compatible endpoint.
+async function selectorFor(ctx, auth, model) {
+  if (typeof model !== 'string' || !model || model === 'default') return { route: 'default' };
+  if (await ctx.docs.get(`ai:route:${auth.tenant}:${model}`)) return { route: model };
+  const slash = model.indexOf('/');
+  if (slash > 0) return { provider: model.slice(0, slash), model: model.slice(slash + 1) };
+  if (auth.env === 'sandbox' && model.startsWith('mock')) return { provider: 'mock', model };
+  throw new ApiError(404, 'MODEL_NOT_FOUND', `model "${model}" is not a route or a provider/model; use a route name, "provider/model", or "default"`);
+}
+
+// POST /v1/ai/chat/completions : standard OpenAI chat completions, streaming or not.
+export async function completions(ctx, auth, body) {
+  const selector = await selectorFor(ctx, auth, body.model);
+  const s = await prepare(ctx, auth, body, selector);
+  if (s.req.stream) return executeStream(ctx, auth, s);
+  const r = await execute(ctx, auth, s, undefined);
+  const out = toOpenAIResponse({ id: `chatcmpl-${r.callId}`, model: r.model, message: r.message, finish_reason: r.finish_reason, usage: r.usage, extra: { route: r.routeName, provider: r.provider, cached: r.cached, attempts: r.attempts, log: r.log } });
+  return json(out, 200, nexuraHeaders(r));
+}
+
+// GET /v1/ai/models : OpenAI-style list plus which providers and routes exist. Never returns secrets.
+export async function models(ctx, auth) {
+  const providers = await listProviders(ctx, auth);
+  const routes = await listRoutes(ctx, auth);
+  const usedBy = (provider, model) => routes.filter((r) => r.targets.some((t) => t.provider === provider && t.model === model)).map((r) => r.name);
+  return {
+    object: 'list',
+    data: [
+      ...routes.map((r) => ({ id: r.name, object: 'model', created: 0, owned_by: 'nexura-route', targets: r.targets, cache_ttl: r.cache_ttl })),
+      ...providers.flatMap((p) => p.models.map((m) => ({ id: `${p.name}/${m}`, object: 'model', created: 0, owned_by: p.name, routes: usedBy(p.name, m) }))),
+    ],
+    providers: providers.map((p) => ({ name: p.name, type: p.type, builtin: p.builtin === true, base_url: p.base_url, models: p.models.map((m) => ({ id: m, routes: usedBy(p.name, m) })) })),
+    routes: routes.map((r) => ({ name: r.name, targets: r.targets, cache_ttl: r.cache_ttl })),
+  };
 }
 
 export const logs = (ctx, auth, limit) => hashlog.read(ctx.db, scope(auth), { limit });

@@ -25,7 +25,7 @@ const info = (opts = {}) => ({
     'POST /v1/intents/:id/attest {attestor: A|B, outcome: confirmed|failed|ambiguous, amount}',
     'GET  /v1/events', 'POST /v1/callbacks/daraja/stk/:token (needs CALLBACK_TOKEN)',
     'GET  /v1/me', 'GET  /v1/usage',
-    'POST /v1/ai/chat', 'GET|PUT|DELETE /v1/ai/providers/:name', 'GET|PUT|DELETE /v1/ai/routes/:name', 'GET  /v1/ai/logs[/verify|/head]',
+    'POST /v1/ai/chat', 'POST /v1/ai/chat/completions (OpenAI format, streaming)', 'GET  /v1/ai/models', 'GET|PUT|DELETE /v1/ai/providers/:name', 'GET|PUT|DELETE /v1/ai/routes/:name', 'GET  /v1/ai/logs[/verify|/head]',
     'POST /v1/loyalty/programs', 'POST /v1/loyalty/programs/:id/(earn|redeem|adjust)', 'GET  /v1/loyalty/programs/:id/members/:member', 'POST /v1/loyalty/splits',
     'PUT  /v1/recs/items', 'POST /v1/recs/events', 'GET  /v1/recs/users/:id', 'GET  /v1/recs/items/:id/similar', 'GET  /v1/recs/popular',
     'ADMIN /v1/admin/developers (x-admin-key)',
@@ -44,7 +44,7 @@ export async function handle(request, store, opts = {}) {
     if (method === 'GET' && (path === '/' || path === '/v1/health')) return json({ ok: true, ...info(opts) });
 
     // Platform APIs (admin, developer self-service, AI gateway, loyalty, recommendations) use developer keys.
-    const platformCtx = { db: opts.db, cache: opts.cache, now: opts.now ?? Date.now, fetch: opts.fetch ?? globalThis.fetch, adminKey: opts.adminKey, encryptionKey: opts.encryptionKey, timeoutMs: opts.timeoutMs };
+    const platformCtx = { db: opts.db, cache: opts.cache, waitUntil: opts.waitUntil, now: opts.now ?? Date.now, fetch: opts.fetch ?? globalThis.fetch, adminKey: opts.adminKey, encryptionKey: opts.encryptionKey, timeoutMs: opts.timeoutMs };
     const platform = await platformRoute(request, { path, method, url }, platformCtx);
     if (platform) return platform;
 
