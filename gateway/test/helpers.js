@@ -69,3 +69,18 @@ export const usageOnly = (p, c) => ({ id: 'chatcmpl-up', object: 'chat.completio
 export const DONE = 'data: [DONE]\n\n';
 // Parse an SSE body into its data payloads (objects, or "[DONE]").
 export const parseSse = (text) => text.split('\n\n').map((b) => b.trim()).filter(Boolean).map((b) => b.replace(/^data: /, '')).map((d) => (d === '[DONE]' ? d : JSON.parse(d)));
+
+// A scripted stand-in for the Workers AI binding (env.AI). Each step is (model, input) => result, or throws.
+export function scriptedAi(...steps) {
+  const calls = [];
+  const ai = {
+    async run(model, input) {
+      calls.push({ model, input });
+      const step = steps.shift();
+      if (!step) throw new Error('unexpected extra AI call');
+      return step(model, input);
+    },
+  };
+  ai.calls = calls;
+  return ai;
+}

@@ -8,12 +8,13 @@
 import { ApiError } from './errors.js';
 import { sha256Hex, stableStringify, randomToken, encryptSecret, decryptSecret } from './crypto.js';
 import * as hashlog from './hashlog.js';
-import { meterUnits } from './spine.js';
+import { meterUnits, meterCustom, unmeterCall } from './spine.js';
 import { json, cors } from './http.js';
 import { SseParser, sseData, SSE_DONE, readWithTimeout } from './aistream.js';
 import {
   validateRequest, semantic, textOf, openaiBody, fromOpenAIResponse, toAnthropicRequest, fromAnthropicResponse,
-  OpenAIStream, AnthropicStream, Accumulator, usageChunk, toOpenAIResponse,
+  OpenAIStream, AnthropicStream, WorkersAIStream, Accumulator, usageChunk, toOpenAIResponse,
+  workersAIInput, fromWorkersAI, estimateTokens, charsOf,
 } from './aiformat.js';
 
 const NAME = /^[a-z0-9][a-z0-9_-]{0,39}$/;
@@ -27,8 +28,21 @@ const cacheGet = async (ctx, key) => { try { return await ctx.cache.get(key); } 
 const cachePut = async (ctx, key, value, ttl) => { try { await ctx.cache.put(key, value, { ttl }); } catch { /* ignore */ } };
 
 class ProviderFail extends Error {
-  constructor(kind, status, message) { super(message); this.kind = kind; this.status = status; }
+  constructor(kind, status, message, retryAfter = null) { super(message); this.kind = kind; this.status = status; this.retryAfter = retryAfter; }
 }
+// Retry-After is either seconds or an HTTP date. Result is milliseconds, capped at one hour.
+function retryAfterMs(res, now) {
+  const v = res?.headers?.get?.('retry-after');
+  if (!v) return null;
+  const n = Number(v);
+  if (Number.isFinite(n)) return Math.min(Math.max(n, 0), 3600) * 1000;
+  const t = Date.parse(v);
+  return Number.isFinite(t) ? Math.min(Math.max(t - now, 0), 3_600_000) : null;
+}
+const timeoutOf = (ctx, p) => p.timeout_ms ?? ctx.timeoutMs ?? 30_000;
+const isOpenAI = (p) => p.type === 'openai' || p.type === 'google';
+const GOOGLE_BASE = 'https://generativelanguage.googleapis.com/v1beta/openai'; // Google's OpenAI-compatible endpoint
+const PROVIDER_TYPES = ['openai', 'anthropic', 'google', 'workers-ai'];
 const shouldFallThrough = (e) => e.kind !== 'http' || e.status === 401 || e.status === 403 || e.status === 404 || e.status === 408 || e.status === 429 || e.status >= 500;
 
 function validateBaseUrl(raw) {
@@ -41,7 +55,7 @@ function validateBaseUrl(raw) {
   return u.origin + u.pathname.replace(/\/+$/, '');
 }
 
-const publicProvider = ({ secret, ...rest }) => rest;
+const publicProvider = ({ secret, ...rest }, now) => ({ ...rest, cooldown_until: rest.cooldown_until && rest.cooldown_until > now ? new Date(rest.cooldown_until).toISOString() : null });
 
 async function loadProviders(ctx, auth) {
   const out = [];
@@ -49,27 +63,41 @@ async function loadProviders(ctx, auth) {
   return out.filter(Boolean).sort((a, b) => (a.created_at + a.name < b.created_at + b.name ? -1 : 1));
 }
 
+const intIn = (v, lo, hi, what) => {
+  if (v === undefined || v === null) return undefined;
+  if (!Number.isInteger(v) || v < lo || v > hi) throw new ApiError(400, 'BAD_REQUEST', `${what} must be an integer from ${lo} to ${hi}`);
+  return v;
+};
+
 export async function putProvider(ctx, auth, name, body) {
   if (!NAME.test(name) || name === 'mock') throw new ApiError(400, 'BAD_REQUEST', 'provider name must be lowercase letters, digits, - or _ (and not "mock")');
-  if (body.type !== 'openai' && body.type !== 'anthropic') throw new ApiError(400, 'BAD_REQUEST', 'type must be "openai" (any OpenAI-compatible API) or "anthropic"');
-  if (typeof body.api_key !== 'string' || !body.api_key.trim() || body.api_key.length > 500) throw new ApiError(400, 'BAD_REQUEST', 'api_key is required');
+  if (!PROVIDER_TYPES.includes(body.type)) throw new ApiError(400, 'BAD_REQUEST', `type must be one of: ${PROVIDER_TYPES.join(', ')} ("openai" works with any OpenAI-compatible API)`);
+  const keyless = body.type === 'workers-ai';
+  if (keyless && body.api_key !== undefined) throw new ApiError(400, 'BAD_REQUEST', 'workers-ai needs no api_key: it uses the AI binding of this deployment');
+  if (!keyless && (typeof body.api_key !== 'string' || !body.api_key.trim() || body.api_key.length > 500)) throw new ApiError(400, 'BAD_REQUEST', 'api_key is required');
   if (!Array.isArray(body.models) || !body.models.length || body.models.length > 20 || body.models.some((m) => typeof m !== 'string' || !m || m.length > 100)) throw new ApiError(400, 'BAD_REQUEST', 'models must be a list of 1 to 20 model names');
-  if (!ctx.encryptionKey) throw new ApiError(503, 'ENCRYPTION_NOT_CONFIGURED', 'this deployment has no ENCRYPTION_KEY, so provider keys cannot be stored');
+  if (keyless && !ctx.ai) throw new ApiError(503, 'WORKERS_AI_NOT_CONFIGURED', 'this deployment has no AI binding (add "ai": {"binding": "AI"} to wrangler.jsonc)');
+  if (!keyless && !ctx.encryptionKey) throw new ApiError(503, 'ENCRYPTION_NOT_CONFIGURED', 'this deployment has no ENCRYPTION_KEY, so provider keys cannot be stored');
+  const limits = {
+    rpm: intIn(body.rpm, 1, 1_000_000, 'rpm'), rpd: intIn(body.rpd, 1, 100_000_000, 'rpd'),
+    timeout_ms: intIn(body.timeout_ms, 1000, 120_000, 'timeout_ms'), idle_timeout_ms: intIn(body.idle_timeout_ms, 1000, 300_000, 'idle_timeout_ms'),
+  };
   const existing = await ctx.docs.get(`ai:prov:${auth.tenant}:${name}`);
   if (!existing && (await loadProviders(ctx, auth)).length >= MAX_PROVIDERS) throw new ApiError(409, 'LIMIT_REACHED', `at most ${MAX_PROVIDERS} providers per environment`);
   const rec = {
     name, type: body.type, models: body.models,
     base_url: body.type === 'openai' && body.base_url ? validateBaseUrl(body.base_url) : undefined,
-    secret: await encryptSecret(body.api_key.trim(), ctx.encryptionKey),
-    key_hint: `...${body.api_key.trim().slice(-4)}`,
+    ...(keyless ? {} : { secret: await encryptSecret(body.api_key.trim(), ctx.encryptionKey), key_hint: `...${body.api_key.trim().slice(-4)}` }),
+    ...limits,
+    last_status: existing?.last_status ?? null, last_status_at: existing?.last_status_at ?? null, cooldown_until: existing?.cooldown_until ?? null,
     created_at: existing?.created_at ?? iso(ctx), updated_at: iso(ctx),
   };
   await ctx.docs.put(`ai:prov:${auth.tenant}:${name}`, rec);
-  return publicProvider(rec);
+  return publicProvider(rec, ctx.now());
 }
 
 export async function listProviders(ctx, auth) {
-  const list = (await loadProviders(ctx, auth)).map(publicProvider);
+  const list = (await loadProviders(ctx, auth)).map((p) => publicProvider(p, ctx.now()));
   return auth.env === 'sandbox' ? [{ ...MOCK, builtin: true }, ...list] : list;
 }
 
@@ -130,8 +158,6 @@ async function resolveTargets(ctx, auth, body) {
 
 const clip = (s) => String(s).slice(0, 200);
 const STREAM_IDLE_MS = 60_000; // longest silence allowed between two chunks of a stream
-const estimateTokens = (chars) => Math.ceil(chars / 4);
-const charsOf = (messages) => messages.reduce((n, m) => n + textOf(m.content).length + (m.tool_calls ?? []).reduce((k, t) => k + t.function.arguments.length, 0), 0);
 const hashOfResponse = (message) => sha256Hex(message.tool_calls?.length ? stableStringify({ content: message.content, tool_calls: message.tool_calls }) : message.content ?? '');
 const zeroUsage = { input_tokens: 0, output_tokens: 0 };
 
@@ -167,21 +193,42 @@ function mockStream(req, model) {
 
 // ----- upstream request for a real provider -----
 function upstream(p, secret, model, req, stream) {
-  if (p.type === 'openai') {
-    return { url: `${p.base_url ?? 'https://api.openai.com/v1'}/chat/completions`, headers: { 'content-type': 'application/json', authorization: `Bearer ${secret}` }, body: openaiBody(req, model, { stream }) };
+  if (isOpenAI(p)) {
+    const base = p.type === 'google' ? GOOGLE_BASE : p.base_url ?? 'https://api.openai.com/v1';
+    return { url: `${base}/chat/completions`, headers: { 'content-type': 'application/json', authorization: `Bearer ${secret}` }, body: openaiBody(req, model, { stream }) };
   }
   return { url: 'https://api.anthropic.com/v1/messages', headers: { 'content-type': 'application/json', 'x-api-key': secret, 'anthropic-version': '2023-06-01' }, body: toAnthropicRequest(req, model, { stream }) };
 }
 
+async function callWorkersAI(ctx, p, { model, req }) {
+  if (!ctx.ai) throw new ProviderFail('network', 0, 'the Workers AI binding is not configured');
+  let timer;
+  try {
+    const out = await Promise.race([
+      ctx.ai.run(model, workersAIInput(req, model, { stream: false })),
+      new Promise((_, reject) => { timer = setTimeout(() => reject(Object.assign(new Error('timeout'), { name: 'TimeoutError' })), timeoutOf(ctx, p)); }),
+    ]);
+    const r = fromWorkersAI(out, req);
+    if (!r) throw new ProviderFail('http', 502, 'malformed Workers AI response');
+    return r;
+  } catch (e) {
+    if (e instanceof ProviderFail) throw e;
+    throw new ProviderFail(e?.name === 'TimeoutError' ? 'timeout' : 'network', 0, clip(e?.message ?? e));
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 async function callProvider(ctx, p, secret, { model, req }) {
   if (p.type === 'mock') return mockResult(req, model);
+  if (p.type === 'workers-ai') return callWorkersAI(ctx, p, { model, req });
   const ctl = new AbortController();
-  const timer = setTimeout(() => ctl.abort(), ctx.timeoutMs ?? 30_000);
+  const timer = setTimeout(() => ctl.abort(), timeoutOf(ctx, p));
   try {
     const u = upstream(p, secret, model, req, false);
     const res = await ctx.fetch(u.url, { method: 'POST', signal: ctl.signal, headers: u.headers, body: JSON.stringify(u.body) });
-    if (!res.ok) { await res.text().catch(() => ''); throw new ProviderFail('http', res.status, `provider returned HTTP ${res.status}`); }
-    const r = (p.type === 'openai' ? fromOpenAIResponse : fromAnthropicResponse)(await res.json());
+    if (!res.ok) { await res.text().catch(() => ''); throw new ProviderFail('http', res.status, `provider returned HTTP ${res.status}`, retryAfterMs(res, ctx.now())); }
+    const r = (isOpenAI(p) ? fromOpenAIResponse : fromAnthropicResponse)(await res.json());
     if (!r) throw new ProviderFail('http', 502, 'malformed provider response');
     return r;
   } catch (e) {
@@ -196,21 +243,42 @@ async function callProvider(ctx, p, secret, { model, req }) {
 // Open an upstream stream and read until the first translated chunk exists. Anything that goes wrong
 // before that is a normal failure (the caller may fall back to the next target).
 async function openStream(ctx, p, secret, { model, req, ac }) {
-  const ttfb = ctx.timeoutMs ?? 30_000;
+  const ttfb = timeoutOf(ctx, p);
   const timer = setTimeout(() => ac.abort(), ttfb);
   try {
     let res;
     if (p.type === 'mock') res = mockStream(req, model);
-    else {
+    else if (p.type === 'workers-ai') {
+      if (!ctx.ai) throw new ProviderFail('network', 0, 'the Workers AI binding is not configured');
+      let t2;
+      const out = await Promise.race([
+        ctx.ai.run(model, workersAIInput(req, model, { stream: true })),
+        new Promise((_, reject) => { t2 = setTimeout(() => reject(Object.assign(new Error('timeout'), { name: 'TimeoutError' })), ttfb); }),
+      ]).finally(() => clearTimeout(t2));
+      if (!(out instanceof ReadableStream)) throw new ProviderFail('http', 502, 'Workers AI did not return a stream');
+      res = { body: out };
+    } else {
       const u = upstream(p, secret, model, req, true);
-      res = await ctx.fetch(u.url, { method: 'POST', signal: ac.signal, headers: u.headers, body: JSON.stringify(u.body) });
-      if (!res.ok) { await res.text().catch(() => ''); throw new ProviderFail('http', res.status, `provider returned HTTP ${res.status}`); }
+      const send = (body) => ctx.fetch(u.url, { method: 'POST', signal: ac.signal, headers: u.headers, body: JSON.stringify(body) });
+      let r = await send(u.body);
+      if (!r.ok) {
+        const text = await r.text().catch(() => '');
+        // Some OpenAI-compatible APIs reject stream_options. Retry once without it (usage is then estimated).
+        if (r.status === 400 && u.body.stream_options && /stream_options|include_usage/i.test(text)) {
+          const { stream_options: _drop, ...rest } = u.body;
+          r = await send(rest);
+          if (!r.ok) { await r.text().catch(() => ''); throw new ProviderFail('http', r.status, `provider returned HTTP ${r.status}`, retryAfterMs(r, ctx.now())); }
+        } else {
+          throw new ProviderFail('http', r.status, `provider returned HTTP ${r.status}`, retryAfterMs(r, ctx.now()));
+        }
+      }
+      res = r;
     }
     if (!res.body) throw new ProviderFail('network', 0, 'provider sent no body');
     const reader = res.body.getReader();
     const dec = new TextDecoder();
     const parser = new SseParser();
-    const translator = p.type === 'anthropic' ? new AnthropicStream(model) : new OpenAIStream();
+    const translator = p.type === 'anthropic' ? new AnthropicStream(model) : p.type === 'workers-ai' ? new WorkersAIStream(model) : new OpenAIStream();
     const first = [];
     try {
       while (!first.length) {
@@ -239,43 +307,141 @@ async function providerMap(ctx, auth) {
   return providers;
 }
 
+// ---- provider guards: local rpm/rpd limits (atomic) and cool-down after a 429 ----
+// Only providers that set rpm/rpd cost any extra database writes. Cool-down and last_status live in the provider
+// record we already read, and are written only when they change.
+async function takeSlot(ctx, auth, provider, kind, bucket, limit) {
+  const row = await ctx.db.prepare(
+    'INSERT INTO ai_limits (tenant, provider, kind, bucket, count) VALUES (?, ?, ?, ?, 1) ON CONFLICT (tenant, provider, kind, bucket) DO UPDATE SET count = count + 1 WHERE count < ? RETURNING count',
+  ).bind(auth.tenant, provider, kind, bucket, limit).first();
+  if (row?.count === 1) { // first call of a new window: tidy old windows
+    ctx.waitUntil(ctx.db.prepare('DELETE FROM ai_limits WHERE tenant = ? AND provider = ? AND kind = ? AND bucket < ?').bind(auth.tenant, provider, kind, bucket - 1).run());
+  }
+  return row;
+}
+
+// null = go ahead, otherwise {retryAfter} in seconds.
+async function guard(ctx, auth, p) {
+  const now = ctx.now();
+  if (p.cooldown_until && p.cooldown_until > now) return { retryAfter: Math.ceil((p.cooldown_until - now) / 1000) };
+  if (p.rpm) {
+    const bucket = Math.floor(now / 60_000);
+    if (!(await takeSlot(ctx, auth, p.name, 'm', bucket, p.rpm))) return { retryAfter: Math.ceil(((bucket + 1) * 60_000 - now) / 1000) };
+  }
+  if (p.rpd) {
+    const bucket = Math.floor(now / 86_400_000);
+    if (!(await takeSlot(ctx, auth, p.name, 'd', bucket, p.rpd))) return { retryAfter: Math.ceil(((bucket + 1) * 86_400_000 - now) / 1000) };
+  }
+  return null;
+}
+
+async function noteResult(ctx, auth, p, status, retryAfter) {
+  const cooldown = status === 'http_429' ? ctx.now() + (retryAfter ?? 30_000) : null; // honours Retry-After, else 30 s
+  const changed = p.last_status !== status || (status === 'ok' ? Boolean(p.cooldown_until) : cooldown !== null);
+  if (!changed) return;
+  Object.assign(p, { last_status: status, last_status_at: iso(ctx), cooldown_until: cooldown });
+  try { await ctx.docs.put(`ai:prov:${auth.tenant}:${p.name}`, p); } catch { /* status is informational */ }
+}
+
 // Try each target in order. `attempt(p, t, secret)` does the work for one target.
 async function tryTargets(ctx, auth, targets, attempt) {
   const providers = await providerMap(ctx, auth);
   const attempts = [];
   let rejected = null;
+  let sent = false;
+  let wait = Infinity;
   for (const t of targets) {
     const p = providers.get(t.provider);
     if (!p) { attempts.push({ provider: t.provider, model: t.model, error: 'provider_missing' }); continue; }
+    const g = p.type === 'mock' ? null : await guard(ctx, auth, p);
+    if (g) { attempts.push({ provider: p.name, model: t.model, error: 'rate_limited_local' }); wait = Math.min(wait, g.retryAfter); continue; } // never sent
+    sent = true;
     try {
-      const secret = p.type === 'mock' ? null : await decryptSecret(p.secret, ctx.encryptionKey ?? '');
+      const secret = p.type === 'mock' || p.type === 'workers-ai' ? null : await decryptSecret(p.secret, ctx.encryptionKey ?? '');
       const value = await attempt(p, t, secret);
       attempts.push({ provider: p.name, model: t.model, status: 'ok' });
+      if (p.type !== 'mock') await noteResult(ctx, auth, p, 'ok');
       return { ok: { p, t, value }, attempts };
     } catch (e) {
       if (e instanceof ApiError) throw e; // a bad request detected while translating is not a provider failure
       if (e instanceof ProviderFail) {
-        attempts.push({ provider: p.name, model: t.model, error: e.kind === 'http' ? `http_${e.status}` : e.kind });
+        const label = e.kind === 'http' ? `http_${e.status}` : e.kind;
+        attempts.push({ provider: p.name, model: t.model, error: label });
+        await noteResult(ctx, auth, p, label, e.retryAfter);
         if (!shouldFallThrough(e)) { rejected = e; break; }
       } else {
         attempts.push({ provider: p.name, model: t.model, error: 'key_unavailable' });
       }
     }
   }
-  return { ok: null, attempts, rejected };
+  return { ok: null, attempts, rejected, limited: !sent && Number.isFinite(wait) ? { retryAfter: wait } : null };
 }
 
-async function logFailure(ctx, auth, s, attempts, rejected) {
+async function logFailure(ctx, auth, s, attempts, rejected, limited) {
   await hashlog.append(ctx.db, scope(auth), { call_id: s.callId, route: s.routeName, provider: null, model: null, cached: false, status: 'error', latency_ms: ctx.now() - s.t0, usage: zeroUsage, request_hash: s.requestHash, response_hash: null, attempts: attempts.length }, ctx.now);
+  if (limited) throw new ApiError(429, 'RATE_LIMITED_LOCAL', 'every provider on this route is at its limit or cooling down; nothing was sent. Retry later.', { attempts, retry_after: limited.retryAfter });
   if (rejected) throw new ApiError(400, 'PROVIDER_REJECTED', `the provider rejected the request (HTTP ${rejected.status}); fix the request, retrying will not help`, { attempts });
   throw new ApiError(502, 'ALL_PROVIDERS_FAILED', 'every provider on this route failed', { attempts });
 }
 
+// x-nexura-meter: "label=amount[,label=amount]" (max 3). The caller meters its own units; Nexura gives them no meaning.
+function parseMeter(value) {
+  if (value === null || value === undefined || value === '') return [];
+  const parts = value.split(',').map((x) => x.trim()).filter(Boolean);
+  if (parts.length > 3) throw new ApiError(400, 'BAD_REQUEST', 'x-nexura-meter takes at most 3 label=amount pairs');
+  return parts.map((part) => {
+    const m = part.match(/^([a-z][a-z0-9_-]{0,23})=(\d+(?:\.\d+)?)$/);
+    const amount = m ? Math.round(Number(m[2])) : NaN;
+    if (!m || amount > 1_000_000_000) throw new ApiError(400, 'BAD_REQUEST', 'x-nexura-meter must look like label=amount (for example seconds=12.5); label: lowercase letters, digits, - _; amount up to 1,000,000,000');
+    return { label: m[1], amount };
+  });
+}
+
 // Shared setup: validate, resolve the route, hash the request.
-async function prepare(ctx, auth, body, selector) {
+async function prepare(ctx, auth, body, selector, headers, endpoint) {
+  const meter = parseMeter(headers?.get('x-nexura-meter'));
   const req = validateRequest(body);
   const { routeName, targets, cacheTtl } = await resolveTargets(ctx, auth, selector);
-  return { req, routeName, targets, cacheTtl, t0: ctx.now(), callId: `call_${randomToken(9)}`, requestHash: await sha256Hex(stableStringify(semantic(req))), selector };
+  const requestHash = await sha256Hex(stableStringify(semantic(req)));
+  const fingerprint = await sha256Hex(stableStringify({ endpoint, selector, requestHash, cache: body.cache ?? null }));
+  return { req, routeName, targets, cacheTtl, t0: ctx.now(), callId: `call_${randomToken(9)}`, requestHash, selector, meter, fingerprint };
+}
+
+// ---- Idempotency-Key: a retry returns the stored result and is not run, logged or metered again ----
+// Non-streaming only. The stored answer is encrypted at rest and expires (default 10 minutes).
+async function idempotent(ctx, auth, headers, s, run) {
+  const raw = headers?.get('idempotency-key');
+  if (raw === null || raw === undefined) return run();
+  if (s.req.stream) throw new ApiError(400, 'BAD_REQUEST', 'Idempotency-Key is not supported on streaming requests');
+  if (!/^[\x21-\x7e]{1,255}$/.test(raw)) throw new ApiError(400, 'BAD_REQUEST', 'Idempotency-Key must be 1 to 255 visible characters');
+  if (!ctx.encryptionKey) throw new ApiError(503, 'ENCRYPTION_NOT_CONFIGURED', 'this deployment has no ENCRYPTION_KEY, so idempotent results cannot be stored');
+  const key = await sha256Hex(raw);
+  const now = ctx.now();
+  const mine = await ctx.db.prepare(
+    `INSERT INTO ai_idem (tenant, idem_key, req, state, result, expires) VALUES (?, ?, ?, 'pending', NULL, ?)
+     ON CONFLICT (tenant, idem_key) DO UPDATE SET req = excluded.req, state = 'pending', result = NULL, expires = excluded.expires WHERE ai_idem.expires <= ? RETURNING state`,
+  ).bind(auth.tenant, key, s.fingerprint, now + (ctx.idempotencyTtl ?? 600) * 1000, now).first();
+  if (!mine) {
+    const row = await ctx.db.prepare('SELECT req, state, result FROM ai_idem WHERE tenant = ? AND idem_key = ?').bind(auth.tenant, key).first();
+    if (row) {
+      if (row.req !== s.fingerprint) throw new ApiError(422, 'IDEMPOTENCY_MISMATCH', 'this Idempotency-Key was already used with a different request');
+      if (row.state === 'done') {
+        const saved = JSON.parse(await decryptSecret(row.result, ctx.encryptionKey));
+        await unmeterCall(ctx, auth, 'ai'); // same call, not a new one
+        return { body: saved.body, headers: { ...saved.headers, 'x-nexura-idempotent-replay': 'true' } };
+      }
+      throw new ApiError(409, 'IDEMPOTENCY_IN_PROGRESS', 'a request with this Idempotency-Key is still running; retry shortly', { retry_after: 1 });
+    }
+  }
+  try {
+    const out = await run();
+    await ctx.db.prepare("UPDATE ai_idem SET state = 'done', result = ? WHERE tenant = ? AND idem_key = ?").bind(await encryptSecret(JSON.stringify({ body: out.body, headers: out.headers }), ctx.encryptionKey), auth.tenant, key).run();
+    if (Math.random() < 0.05) ctx.waitUntil(ctx.db.prepare('DELETE FROM ai_idem WHERE tenant = ? AND expires <= ?').bind(auth.tenant, ctx.now()).run()); // tidy expired rows now and then
+    return out;
+  } catch (e) {
+    await ctx.db.prepare("DELETE FROM ai_idem WHERE tenant = ? AND idem_key = ? AND state = 'pending'").bind(auth.tenant, key).run().catch(() => {}); // a failed call must not poison the key
+    throw e;
+  }
 }
 
 // Non-streaming call. Returns a plain result; the two public endpoints shape it differently.
@@ -293,12 +459,12 @@ async function execute(ctx, auth, s, cacheOverride) {
     }
   }
 
-  const { ok, attempts, rejected } = await tryTargets(ctx, auth, targets, (p, t, secret) => callProvider(ctx, p, secret, { model: t.model, req }));
-  if (!ok) return logFailure(ctx, auth, s, attempts, rejected);
+  const { ok, attempts, rejected, limited } = await tryTargets(ctx, auth, targets, (p, t, secret) => callProvider(ctx, p, secret, { model: t.model, req }));
+  if (!ok) return logFailure(ctx, auth, s, attempts, rejected, limited);
   const { p, t, value: r } = ok;
   if (ttl > 0) await cachePut(ctx, cacheKey, { provider: p.name, model: t.model, message: r.message, finish_reason: r.finish_reason }, ttl);
   const latency = ctx.now() - s.t0;
-  const entry = await hashlog.append(ctx.db, scope(auth), { call_id: s.callId, route: routeName, provider: p.name, model: t.model, cached: false, status: 'ok', latency_ms: latency, usage: r.usage, request_hash: s.requestHash, response_hash: await hashOfResponse(r.message), attempts: attempts.length }, ctx.now);
+  const entry = await hashlog.append(ctx.db, scope(auth), { call_id: s.callId, route: routeName, provider: p.name, model: t.model, cached: false, status: 'ok', latency_ms: latency, usage: r.usage, usage_source: r.usage_estimated ? 'estimated' : 'provider', request_hash: s.requestHash, response_hash: await hashOfResponse(r.message), attempts: attempts.length }, ctx.now);
   await meterUnits(ctx, auth, 'ai', r.usage.input_tokens + r.usage.output_tokens);
   return { callId: s.callId, routeName, provider: p.name, model: t.model, message: r.message, finish_reason: r.finish_reason, usage: r.usage, cached: false, latency, attempts, log: { seq: entry.seq, hash: entry.hash } };
 }
@@ -307,11 +473,11 @@ async function execute(ctx, auth, s, cacheOverride) {
 // target is committed. Logging and metering happen once, after the stream ends, errors, or the client leaves.
 async function executeStream(ctx, auth, s) {
   const { req, routeName, targets } = s;
-  const { ok, attempts, rejected } = await tryTargets(ctx, auth, targets, async (p, t, secret) => {
+  const { ok, attempts, rejected, limited } = await tryTargets(ctx, auth, targets, async (p, t, secret) => {
     const ac = new AbortController();
     try { return { ...(await openStream(ctx, p, secret, { model: t.model, req, ac })), ac }; } catch (e) { ac.abort(); throw e; }
   });
-  if (!ok) return logFailure(ctx, auth, s, attempts, rejected);
+  if (!ok) return logFailure(ctx, auth, s, attempts, rejected, limited);
   const { p, t, value: opened } = ok;
   const { reader, dec, parser, translator, first } = opened;
   const upstreamAc = opened.ac;
@@ -331,6 +497,7 @@ async function executeStream(ctx, auth, s) {
       const message = { role: 'assistant', content: acc.text || null, ...(calls.length ? { tool_calls: calls.map((c) => ({ id: c.id, type: 'function', function: { name: c.name, arguments: c.arguments } })) } : {}) };
       await hashlog.append(ctx.db, scope(auth), { call_id: s.callId, route: routeName, provider: p.name, model: t.model, cached: false, status, stream: true, latency_ms: ctx.now() - s.t0, usage, usage_source: provided ? 'provider' : 'estimated', request_hash: s.requestHash, response_hash: await hashOfResponse(message), attempts: attempts.length }, ctx.now);
       await meterUnits(ctx, auth, 'ai', usage.input_tokens + usage.output_tokens);
+      if (status === 'ok') await meterCustom(ctx, auth, s.meter);
     } catch (e) {
       console.error('stream finalize failed', e);
     }
@@ -357,12 +524,12 @@ async function executeStream(ctx, auth, s) {
       for (;;) {
         if (closed) return;
         try {
-          const r = await readWithTimeout(reader, STREAM_IDLE_MS);
+          const r = await readWithTimeout(reader, p.idle_timeout_ms ?? STREAM_IDLE_MS);
           if (closed) return; // the client left while we were waiting
           if (r.done) {
             const tail = parser.flush().flatMap((ev) => translator.feed(ev));
             send(controller, [...tail, ...translator.finish()]);
-            if (req.include_usage && p.type === 'anthropic') controller.enqueue(sseData(usageChunk(acc.id ?? translator.id, t.model, translator.usage)));
+            if (req.include_usage && translator.synthUsage()) controller.enqueue(sseData(usageChunk(acc.id ?? translator.id, t.model, translator.usage ?? { input_tokens: estimateTokens(charsOf(req.messages)), output_tokens: estimateTokens(acc.text.length) })));
             controller.enqueue(SSE_DONE);
             closed = true;
             controller.close();
@@ -394,16 +561,23 @@ async function executeStream(ctx, auth, s) {
 
 const nexuraHeaders = (r) => ({ 'x-nexura-call-id': r.callId, 'x-nexura-route': r.routeName, 'x-nexura-provider': r.provider, 'x-nexura-cached': String(r.cached) });
 
-// POST /v1/ai/chat : Nexura envelope (unchanged contract; now also accepts tools and multi-part content).
-export async function chat(ctx, auth, body) {
+// POST /v1/ai/chat : Nexura envelope (unchanged contract; now also takes tools, multi-part content, Idempotency-Key).
+// Returns {body, headers}.
+export async function chat(ctx, auth, body, headers) {
   if (body.stream === true) throw new ApiError(400, 'BAD_REQUEST', 'streaming is available on POST /v1/ai/chat/completions');
-  const s = await prepare(ctx, auth, body, body);
-  const r = await execute(ctx, auth, s, body.cache);
-  return {
-    id: r.callId, route: r.routeName, provider: r.provider, model: r.model,
-    content: r.message.content ?? '', ...(r.message.tool_calls ? { tool_calls: r.message.tool_calls } : {}),
-    finish_reason: r.finish_reason, usage: r.usage, cached: r.cached, latency_ms: r.latency, attempts: r.attempts, log: r.log,
-  };
+  const s = await prepare(ctx, auth, body, body, headers, 'chat');
+  return idempotent(ctx, auth, headers, s, async () => {
+    const r = await execute(ctx, auth, s, body.cache);
+    await meterCustom(ctx, auth, s.meter);
+    return {
+      body: {
+        id: r.callId, route: r.routeName, provider: r.provider, model: r.model,
+        content: r.message.content ?? '', ...(r.message.tool_calls ? { tool_calls: r.message.tool_calls } : {}),
+        finish_reason: r.finish_reason, usage: r.usage, cached: r.cached, latency_ms: r.latency, attempts: r.attempts, log: r.log,
+      },
+      headers: {},
+    };
+  });
 }
 
 // Which route or provider/model a "model" string means on the OpenAI-compatible endpoint.
@@ -417,13 +591,22 @@ async function selectorFor(ctx, auth, model) {
 }
 
 // POST /v1/ai/chat/completions : standard OpenAI chat completions, streaming or not.
-export async function completions(ctx, auth, body) {
+// Returns a Response (stream) or {body, headers}.
+export async function completions(ctx, auth, body, headers) {
   const selector = await selectorFor(ctx, auth, body.model);
-  const s = await prepare(ctx, auth, body, selector);
-  if (s.req.stream) return executeStream(ctx, auth, s);
-  const r = await execute(ctx, auth, s, undefined);
-  const out = toOpenAIResponse({ id: `chatcmpl-${r.callId}`, model: r.model, message: r.message, finish_reason: r.finish_reason, usage: r.usage, extra: { route: r.routeName, provider: r.provider, cached: r.cached, attempts: r.attempts, log: r.log } });
-  return json(out, 200, nexuraHeaders(r));
+  const s = await prepare(ctx, auth, body, selector, headers, 'completions');
+  if (s.req.stream) {
+    if (headers?.get('idempotency-key') != null) throw new ApiError(400, 'BAD_REQUEST', 'Idempotency-Key is not supported on streaming requests');
+    return executeStream(ctx, auth, s);
+  }
+  return idempotent(ctx, auth, headers, s, async () => {
+    const r = await execute(ctx, auth, s, undefined);
+    await meterCustom(ctx, auth, s.meter);
+    return {
+      body: toOpenAIResponse({ id: `chatcmpl-${r.callId}`, model: r.model, message: r.message, finish_reason: r.finish_reason, usage: r.usage, extra: { route: r.routeName, provider: r.provider, cached: r.cached, attempts: r.attempts, log: r.log } }),
+      headers: nexuraHeaders(r),
+    };
+  });
 }
 
 // GET /v1/ai/models : OpenAI-style list plus which providers and routes exist. Never returns secrets.

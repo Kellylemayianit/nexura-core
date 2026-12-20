@@ -49,14 +49,22 @@ const openaiType = (s) => (s === 401 ? 'authentication_error' : s === 403 ? 'per
 async function asOpenAI(fn) {
   try { return await fn(); } catch (e) {
     if (!(e instanceof ApiError)) throw e;
-    return json({ error: { message: e.message, type: openaiType(e.status), param: null, code: e.code.toLowerCase(), ...(e.extra ? { details: e.extra } : {}) } }, e.status);
+    return json({ error: { message: e.message, type: openaiType(e.status), param: null, code: e.code.toLowerCase(), ...(e.extra ? { details: e.extra } : {}) } }, e.status, e.extra?.retry_after ? { 'retry-after': String(e.extra.retry_after) } : {});
   }
 }
 
 async function aiRoutes(request, path, method, url, ctx, auth) {
-  if (method === 'POST' && path === '/v1/ai/chat/completions') return asOpenAI(async () => ai.completions(ctx, auth, await readJson(request, { max: AI_BODY_MAX })));
+  if (method === 'POST' && path === '/v1/ai/chat/completions') {
+    return asOpenAI(async () => {
+      const out = await ai.completions(ctx, auth, await readJson(request, { max: AI_BODY_MAX }), request.headers);
+      return out instanceof Response ? out : json(out.body, 200, out.headers);
+    });
+  }
   if (method === 'GET' && path === '/v1/ai/models') return json(await ai.models(ctx, auth));
-  if (method === 'POST' && path === '/v1/ai/chat') return json(await ai.chat(ctx, auth, await readJson(request, { max: AI_BODY_MAX })));
+  if (method === 'POST' && path === '/v1/ai/chat') {
+    const out = await ai.chat(ctx, auth, await readJson(request, { max: AI_BODY_MAX }), request.headers);
+    return json(out.body, 200, out.headers);
+  }
   if (method === 'GET' && path === '/v1/ai/providers') return json({ providers: await ai.listProviders(ctx, auth) });
   if (method === 'GET' && path === '/v1/ai/routes') return json({ routes: await ai.listRoutes(ctx, auth) });
   if (method === 'GET' && path === '/v1/ai/logs') return json({ logs: await ai.logs(ctx, auth, intParam(url, 'limit', 50, 1, 200)) });

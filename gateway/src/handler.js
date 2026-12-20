@@ -44,7 +44,7 @@ export async function handle(request, store, opts = {}) {
     if (method === 'GET' && (path === '/' || path === '/v1/health')) return json({ ok: true, ...info(opts) });
 
     // Platform APIs (admin, developer self-service, AI gateway, loyalty, recommendations) use developer keys.
-    const platformCtx = { db: opts.db, cache: opts.cache, waitUntil: opts.waitUntil, now: opts.now ?? Date.now, fetch: opts.fetch ?? globalThis.fetch, adminKey: opts.adminKey, encryptionKey: opts.encryptionKey, timeoutMs: opts.timeoutMs };
+    const platformCtx = { db: opts.db, cache: opts.cache, ai: opts.ai, idempotencyTtl: opts.idempotencyTtl, waitUntil: opts.waitUntil, now: opts.now ?? Date.now, fetch: opts.fetch ?? globalThis.fetch, adminKey: opts.adminKey, encryptionKey: opts.encryptionKey, timeoutMs: opts.timeoutMs };
     const platform = await platformRoute(request, { path, method, url }, platformCtx);
     if (platform) return platform;
 
@@ -117,7 +117,7 @@ export async function handle(request, store, opts = {}) {
 
     return json({ error: { code: 'NOT_FOUND', message: `no route for ${method} ${path}` } }, 404);
   } catch (e) {
-    if (e && e.code && e.status) return json({ error: { code: e.code, message: e.message, ...(e.extra ? { details: e.extra } : {}) } }, e.status);
+    if (e && e.code && e.status) return json({ error: { code: e.code, message: e.message, ...(e.extra ? { details: e.extra } : {}) } }, e.status, e.extra?.retry_after ? { 'retry-after': String(e.extra.retry_after) } : {});
     console.error('internal error', e); // details stay in the server log, never in the response
     return json({ error: { code: 'INTERNAL', message: 'internal error' } }, 500);
   }

@@ -9,7 +9,12 @@ const MAX_TOOLS = 128;
 const MAX_TOOL_CALLS = 64;
 
 const bad = (msg) => new ApiError(400, 'BAD_REQUEST', msg);
+const rid = () => `call_${Math.random().toString(36).slice(2, 12)}`;
 const isObj = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
+
+// Rough token count when a provider reports none: about 4 characters per token.
+export const estimateTokens = (chars) => Math.ceil(chars / 4);
+export const charsOf = (messages) => messages.reduce((n, m) => n + textOf(m.content).length + (m.tool_calls ?? []).reduce((k, t) => k + t.function.arguments.length, 0), 0);
 
 // Plain text of a message content (string, or an array of parts).
 export const textOf = (c) => (Array.isArray(c) ? c.map((p) => (typeof p === 'string' ? p : p?.type === 'text' ? p.text ?? '' : '')).join('') : c ?? '');
@@ -214,6 +219,7 @@ const chunk = (id, model, delta, finish = null) => ({ id, object: 'chat.completi
 // Upstream is already OpenAI format: forward chunks, watch for errors, remember usage.
 export class OpenAIStream {
   constructor() { this.usage = null; this.done = false; }
+  synthUsage() { return false; } // the upstream sends its own usage chunk
   feed(ev) {
     if (ev.data === '[DONE]') { this.done = true; return []; }
     let j;
@@ -263,6 +269,7 @@ export class AnthropicStream {
     }
     return out;
   }
+  synthUsage() { return true; }
   finish() {
     const out = [];
     if (this.sentRole) out.push(chunk(this.id, this.model, {}, this.finish_reason ?? 'stop'));
@@ -301,4 +308,64 @@ export function toOpenAIResponse({ id, model, message, finish_reason, usage, ext
     usage: { prompt_tokens: usage.input_tokens, completion_tokens: usage.output_tokens, total_tokens: usage.input_tokens + usage.output_tokens },
     ...(extra ? { x_nexura: extra } : {}),
   };
+}
+
+// ---------- Workers AI ----------
+// Workers AI answers in two shapes depending on the model: older "@cf/..." models return {response, tool_calls, usage};
+// newer models return full OpenAI chat completions. Both are handled here.
+
+function toolCallsFrom(list) {
+  return (Array.isArray(list) ? list : []).map((tc) => {
+    const fn = tc.function ?? tc;
+    const args = fn.arguments;
+    return { id: tc.id ?? rid(), type: 'function', function: { name: fn.name, arguments: typeof args === 'string' ? args : JSON.stringify(args ?? {}) } };
+  }).filter((tc) => tc.function.name);
+}
+
+export function workersAIInput(req, model, { stream }) {
+  const flat = (m) => (Array.isArray(m.content) && m.content.every((p) => p.type === 'text') ? { ...m, content: textOf(m.content) } : m);
+  const input = { messages: req.messages.map(flat) };
+  for (const k of ['max_tokens', 'temperature', 'top_p', 'seed', 'presence_penalty', 'frequency_penalty', 'stop', 'tools', 'tool_choice', 'parallel_tool_calls', 'response_format']) {
+    if (req[k] !== undefined) input[k] = req[k];
+  }
+  if (stream) { input.stream = true; if (!model.startsWith('@cf/')) input.stream_options = { include_usage: true }; }
+  return input;
+}
+
+export function fromWorkersAI(out, req) {
+  if (!out || typeof out !== 'object') return null;
+  if (Array.isArray(out.choices)) return fromOpenAIResponse(out);
+  const calls = toolCallsFrom(out.tool_calls);
+  const text = typeof out.response === 'string' ? out.response : null;
+  if (text === null && !calls.length) return null;
+  const message = { role: 'assistant', content: calls.length && !text ? null : text ?? '' };
+  if (calls.length) message.tool_calls = calls;
+  const u = out.usage;
+  const usage = u ? { input_tokens: u.prompt_tokens ?? 0, output_tokens: u.completion_tokens ?? 0 } : { input_tokens: estimateTokens(charsOf(req.messages)), output_tokens: estimateTokens((text ?? '').length + calls.reduce((n, c) => n + c.function.arguments.length, 0)) };
+  return { message, finish_reason: calls.length ? 'tool_calls' : 'stop', usage, usage_estimated: !u };
+}
+
+export class WorkersAIStream {
+  constructor(model) { this.id = `chatcmpl-${rid().slice(5)}`; this.model = model; this.usage = null; this.mode = null; this.sentRole = false; this.nTools = 0; this.hadTools = false; this.done = false; }
+  synthUsage() { return this.mode === 'legacy'; } // legacy shape has no usage chunk of its own
+  feed(ev) {
+    if (ev.data === '[DONE]') { this.done = true; return []; }
+    let j;
+    try { j = JSON.parse(ev.data); } catch { return []; }
+    if (j.error) throw Object.assign(new Error(String(j.error.message ?? j.error).slice(0, 200)), { upstream: true });
+    if (Array.isArray(j.choices) || j.object === 'chat.completion.chunk') { // newer models: already OpenAI chunks
+      this.mode = 'openai';
+      if (j.usage) this.usage = { input_tokens: j.usage.prompt_tokens ?? 0, output_tokens: j.usage.completion_tokens ?? 0 };
+      return [j];
+    }
+    this.mode ??= 'legacy';
+    if (j.usage) this.usage = { input_tokens: j.usage.prompt_tokens ?? 0, output_tokens: j.usage.completion_tokens ?? 0 };
+    const out = [];
+    const calls = toolCallsFrom(j.tool_calls);
+    if (!this.sentRole && (typeof j.response === 'string' || calls.length)) { this.sentRole = true; out.push(chunk(this.id, this.model, { role: 'assistant', content: '' })); }
+    if (typeof j.response === 'string' && j.response) out.push(chunk(this.id, this.model, { content: j.response }));
+    for (const tc of calls) { this.hadTools = true; out.push(chunk(this.id, this.model, { tool_calls: [{ index: this.nTools++, id: tc.id, type: 'function', function: tc.function }] })); }
+    return out;
+  }
+  finish() { return this.mode === 'legacy' && this.sentRole ? [chunk(this.id, this.model, {}, this.hadTools ? 'tool_calls' : 'stop')] : []; }
 }

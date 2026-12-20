@@ -8,7 +8,7 @@ Two parts:
 2. **Product APIs** (developer key required): AI gateway, loyalty ledger, recommendations, plus accounts, keys and usage.
 
 ```
-cd gateway && npm test     # 113 tests, no installs needed (Node 22)
+cd gateway && npm test     # 140 tests, no installs needed (Node 22)
 ```
 
 ## Access model
@@ -34,7 +34,7 @@ Two entry points share one engine, one log chain and one meter:
 POST /v1/ai/chat/completions   OpenAI chat format, streaming or not. Any OpenAI SDK works: set baseURL to https://HOST/v1/ai
 POST /v1/ai/chat               Nexura envelope {messages, route?, provider?, model?, cache?} (unchanged; now also takes tools and parts)
 GET  /v1/ai/models             OpenAI-style model list + providers, their models, and the routes that use them (no secrets)
-PUT|GET|DELETE /v1/ai/providers/:name    {type: "openai"|"anthropic", api_key, models: [...], base_url?}
+PUT|GET|DELETE /v1/ai/providers/:name    {type: "openai"|"anthropic"|"google"|"workers-ai", api_key?, models: [...], base_url?, rpm?, rpd?, timeout_ms?, idle_timeout_ms?}
 PUT|GET|DELETE /v1/ai/routes/:name       {targets: [{provider, model}, ...], cache_ttl?}
 GET  /v1/ai/logs[/verify|/head]
 ```
@@ -67,6 +67,35 @@ In sandbox, `mock-1` (or any `mock...`) uses the built-in mock provider, which a
   cancelled and the call is still logged (`status: "client_closed"`) and metered for what was produced.
 - The usage chunk is forwarded to the client only if it sends `stream_options: {include_usage: true}`.
 - Streams are not cached. Limits: 30 s to the first chunk, 60 s of silence between chunks.
+
+**Provider types:**
+- `openai`: any OpenAI-compatible API (OpenRouter, NVIDIA, Groq, ...). Set `base_url` (https, public hosts only).
+- `anthropic`: Claude, translated to and from the OpenAI format.
+- `google`: Gemini through Google's OpenAI-compatible endpoint (supports tools and streaming). Only `api_key` and `models`; the URL is fixed.
+- `workers-ai`: Cloudflare Workers AI through the `AI` binding in `wrangler.jsonc`. **No api_key.** Older `@cf/...` models answer
+  in a `{response, tool_calls}` shape and newer models in full OpenAI shape; both are handled. Model names go in as
+  `wai/@cf/meta/llama-3.1-8b-instruct`. Without the binding, adding one answers 503 `WORKERS_AI_NOT_CONFIGURED`.
+
+**Provider guards** (per provider, optional):
+- `rpm` / `rpd`: requests per minute / per UTC day, counted atomically. A limited target is **skipped without sending anything** and
+  recorded as `rate_limited_local` in `attempts`. If every target on a route is limited, the answer is `429` with `Retry-After`.
+  Only providers that set a limit cost database writes.
+- After a `429` from a provider, it cools down for the `Retry-After` it sent (seconds or an HTTP date; 30 s if it sent none;
+  at most 1 hour). Targets in cool-down are skipped the same way.
+- `GET /v1/ai/providers` shows `last_status`, `last_status_at` and `cooldown_until`. They are written only when they change.
+
+**Timeouts:** `timeout_ms` (1,000 to 120,000; default 30,000) covers a whole non-streaming call and the wait for a stream's first chunk.
+`idle_timeout_ms` (1,000 to 300,000; default 60,000) is the longest silence allowed between chunks of a stream.
+
+**Idempotency-Key** (non-streaming only, both endpoints): send the header and a retry returns the stored result with
+`x-nexura-idempotent-replay: true`. It is not run, logged or metered again. The same key with a different request is `422`;
+a request still running is `409` (retry shortly); a failed call does not keep the key. Results are stored **encrypted**
+and expire after 10 minutes. Needs `ENCRYPTION_KEY`. Streaming requests with the header are refused (400).
+
+**Your own meter units:** send `x-nexura-meter: label=amount[,label=amount]` (up to 3; label lowercase letters, digits, - _;
+amount a number up to 1,000,000,000, rounded). Nexura stores them as separate counters (`meter:<label>` in `GET /v1/usage`) next to
+the real ones and gives them no meaning. They never change quotas or token counts. Recorded only when the call succeeds
+(for a stream: when it ends normally); not recorded again on an idempotent replay.
 
 **Limits:** request body 4 MB on the AI endpoints (base64 images fit), message text 200,000 characters, 200 messages,
 128 tools. Responses carry `x-nexura-call-id`, `x-nexura-route`, `x-nexura-provider` headers.

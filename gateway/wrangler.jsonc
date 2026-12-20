@@ -10,6 +10,10 @@
     { "binding": "DB", "database_name": "nexura-platform", "database_id": "f8b60c22-69bf-45dc-b0f8-196f20a0df26" }
   ],
 
+  // Workers AI binding (optional). Only needed for AI providers of type "workers-ai". No API key is involved.
+  // If a deploy ever complains about it, delete this block: everything else keeps working.
+  "ai": { "binding": "AI" },
+
   // KV caches AI responses only. Optional: without it the cache falls back to D1.
   "kv_namespaces": [
     { "binding": "NEXURA_CACHE", "id": "4d68c831770b4c1cb744b0636e6460db" }

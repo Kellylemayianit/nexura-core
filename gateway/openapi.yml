@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Nexura Gateway (AI endpoints)
-  version: 0.3.0
+  version: 0.4.0
   description: |
     OpenAI-compatible AI gateway. Bring your own providers; Nexura authenticates, routes, limits, caches and logs.
     Auth: `Authorization: Bearer nx_...` or `x-api-key: nx_...`. Platform admin routes use `x-admin-key` (not listed here).
@@ -19,6 +19,9 @@ paths:
         `model` is a route name, `provider/model`, or `default`. With `stream: true` the response is Server-Sent Events;
         fallback to another target happens only before the first chunk. Logged and metered once, after the stream ends.
       operationId: createChatCompletion
+      parameters:
+        - { $ref: '#/components/parameters/IdempotencyKey' }
+        - { $ref: '#/components/parameters/NexuraMeter' }
       requestBody:
         required: true
         content:
@@ -40,12 +43,17 @@ paths:
         '401': { $ref: '#/components/responses/NexuraError' }
         '404': { $ref: '#/components/responses/OpenAIError' }
         '413': { $ref: '#/components/responses/OpenAIError' }
-        '429': { $ref: '#/components/responses/NexuraError' }
+        '409': { $ref: '#/components/responses/OpenAIError' }
+        '422': { $ref: '#/components/responses/OpenAIError' }
+        '429': { $ref: '#/components/responses/NexuraError', description: 'Sandbox quota (Nexura error shape) or rate_limited_local when every provider is at its limit (with Retry-After).' }
         '502': { $ref: '#/components/responses/OpenAIError' }
   /v1/ai/chat:
     post:
       summary: Nexura envelope chat (non-streaming)
       operationId: chat
+      parameters:
+        - { $ref: '#/components/parameters/IdempotencyKey' }
+        - { $ref: '#/components/parameters/NexuraMeter' }
       requestBody:
         required: true
         content:
@@ -106,12 +114,16 @@ paths:
           application/json:
             schema:
               type: object
-              required: [type, api_key, models]
+              required: [type, models]
               properties:
-                type: { type: string, enum: [openai, anthropic], description: '"openai" works with any OpenAI-compatible API' }
-                api_key: { type: string }
+                type: { type: string, enum: [openai, anthropic, google, workers-ai], description: '"openai" works with any OpenAI-compatible API; "google" uses Google''s OpenAI-compatible endpoint; "workers-ai" uses the AI binding and takes no api_key' }
+                api_key: { type: string, description: 'Required except for workers-ai' }
                 models: { type: array, items: { type: string }, minItems: 1, maxItems: 20 }
                 base_url: { type: string, description: 'https only; public hosts only (type openai)' }
+                rpm: { type: integer, minimum: 1, description: Requests per minute allowed to this provider. Limited targets are skipped locally. }
+                rpd: { type: integer, minimum: 1, description: Requests per UTC day allowed to this provider. }
+                timeout_ms: { type: integer, minimum: 1000, maximum: 120000, description: 'Whole-call limit, and time to first chunk for streams (default 30000)' }
+                idle_timeout_ms: { type: integer, minimum: 1000, maximum: 300000, description: 'Longest silence between stream chunks (default 60000)' }
       responses:
         '200': { description: Provider (without the key) }
     delete:
@@ -120,7 +132,7 @@ paths:
         '200': { description: Deleted }
   /v1/ai/providers:
     get:
-      summary: List providers (without keys)
+      summary: List providers (without keys). Includes last_status, last_status_at and cooldown_until.
       responses:
         '200': { description: Providers }
   /v1/ai/routes/{name}:
@@ -164,6 +176,19 @@ paths:
       responses:
         '200': { description: '{seq, hash}' }
 components:
+  parameters:
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: false
+      description: 'Non-streaming only. A retry returns the stored result (x-nexura-idempotent-replay: true) and is not run, logged or metered again. Results are encrypted and expire after 10 minutes.'
+      schema: { type: string, maxLength: 255 }
+    NexuraMeter:
+      name: x-nexura-meter
+      in: header
+      required: false
+      description: 'Caller-defined units: label=amount[,label=amount] (max 3). Stored as separate counters named meter:<label> in /v1/usage. Recorded on success only.'
+      schema: { type: string, example: 'seconds=12.5,frames=300' }
   securitySchemes:
     bearer: { type: http, scheme: bearer }
     apiKey: { type: apiKey, in: header, name: x-api-key }

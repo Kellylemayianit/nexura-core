@@ -151,3 +151,18 @@ export async function getUsage(ctx, devId, { days = 30 } = {}) {
   });
   return { days, totals: Object.values(totals), rows };
 }
+
+// A replayed idempotent request is the same call, not a new one: take back the call counted on arrival.
+export async function unmeterCall(ctx, auth, product) {
+  const day = dayOf(ctx.now());
+  const dec = (p) => ctx.db.prepare('UPDATE usage SET calls = MAX(calls - 1, 0) WHERE dev = ? AND env = ? AND day = ? AND product = ?').bind(auth.dev.id, auth.env, day, p);
+  await ctx.db.batch([dec('_all'), dec(product)]);
+}
+
+// Caller-supplied meter units (header x-nexura-meter: label=amount). Nexura gives them no meaning: they are
+// stored as their own counters (product "meter:<label>") next to the real ones, and never touch quotas or tokens.
+export async function meterCustom(ctx, auth, pairs) {
+  const day = dayOf(ctx.now());
+  const stmts = pairs.filter((p) => p.amount > 0).map((p) => bump(ctx, auth.dev.id, auth.env, day, `meter:${p.label}`, 0, p.amount));
+  if (stmts.length) await ctx.db.batch(stmts);
+}

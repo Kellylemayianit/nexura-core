@@ -39,6 +39,17 @@ export const SCHEMA = [
      req TEXT NOT NULL, result TEXT NOT NULL, created INTEGER NOT NULL,
      PRIMARY KEY (tenant, program, idem_key))`,
 
+  // AI provider guards: one row per provider per minute/day window; updated by one atomic statement.
+  `CREATE TABLE IF NOT EXISTS ai_limits (
+     tenant TEXT NOT NULL, provider TEXT NOT NULL, kind TEXT NOT NULL, bucket INTEGER NOT NULL,
+     count INTEGER NOT NULL DEFAULT 0,
+     PRIMARY KEY (tenant, provider, kind, bucket))`,
+  // Idempotency-Key records. The stored result is encrypted; rows expire after a few minutes.
+  `CREATE TABLE IF NOT EXISTS ai_idem (
+     tenant TEXT NOT NULL, idem_key TEXT NOT NULL, req TEXT NOT NULL, state TEXT NOT NULL,
+     result TEXT, expires INTEGER NOT NULL,
+     PRIMARY KEY (tenant, idem_key))`,
+
   `CREATE TABLE IF NOT EXISTS recs_items (
      tenant TEXT NOT NULL, space TEXT NOT NULL, id TEXT NOT NULL, title TEXT, tags TEXT NOT NULL,
      PRIMARY KEY (tenant, space, id))`,
