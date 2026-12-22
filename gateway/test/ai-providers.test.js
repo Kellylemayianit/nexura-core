@@ -83,6 +83,22 @@ test('workers-ai: tool_calls in the older shape (object arguments) become OpenAI
   assert.ok((await aiUsage(as)).units > 0);
 });
 
+test('workers-ai: a tool-calling history is sent with content "" (the live API rejects null) and the tool result turn works', async () => {
+  const ai = scriptedAi(() => ({ choices: [{ message: { role: 'assistant', content: 'It is 24C.' }, finish_reason: 'stop' }], usage: { prompt_tokens: 30, completion_tokens: 6 } }));
+  const p = platform({ ai });
+  const { as } = await p.developer();
+  await as('/v1/ai/providers/wai', { method: 'PUT', body: { type: 'workers-ai', models: ['@cf/meta/llama-3.3-70b-instruct-fp8-fast'] } });
+  const call = { id: 'chatcmpl-tool-1', type: 'function', function: { name: 'get_weather', arguments: '{"city":"Nairobi"}' } };
+  const j = await (await completions(as, { model: 'wai/@cf/meta/llama-3.3-70b-instruct-fp8-fast', tools: [weather], messages: [
+    ...msg('weather in Nairobi?'), { role: 'assistant', content: null, tool_calls: [call] }, { role: 'tool', tool_call_id: call.id, content: '{"temp_c":24}' } ] })).json();
+  assert.equal(j.choices[0].message.content, 'It is 24C.');
+  const sent = ai.calls[0].input.messages;
+  assert.equal(sent[1].content, ''); // not null
+  assert.deepEqual(sent[1].tool_calls, [call]);
+  assert.equal(sent[2].tool_call_id, call.id);
+  assert.ok(sent.every((m) => typeof m.content === 'string'));
+});
+
 test('workers-ai (newer model shape): full OpenAI choices pass through untouched', async () => {
   const ai = scriptedAi(() => ({ choices: [{ message: { role: 'assistant', content: 'from a new model' }, finish_reason: 'stop' }], usage: { prompt_tokens: 4, completion_tokens: 2 } }));
   const p = platform({ ai });

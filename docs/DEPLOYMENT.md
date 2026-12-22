@@ -2,16 +2,18 @@
 
 Everything here works from a browser plus `curl`. Nothing needs to be installed on your PC.
 
-## Status (17 Dec 2026)
+## Status (21 Dec 2026)
 
 | Item | State |
 |---|---|
 | Repo on GitHub, CI green | Done |
 | Worker `nexura-core` deployed from GitHub (Workers Builds, branch `main`, root `gateway`) | Done. Every commit to `main` redeploys. |
 | D1 database `nexura-platform` and KV namespace `nexura-cache` | Created. Bound in `gateway/wrangler.jsonc`. |
-| Worker secrets (`ADMIN_KEY`, `ENCRYPTION_KEY`, `API_KEY`, `ATTESTOR_KEY`, `CALLBACK_TOKEN`) | **You set these (section 3).** |
-| First pilot developer onboarded | Not yet (section 5) |
-| Daraja sandbox toolkit | Not started |
+| Worker secrets (`ADMIN_KEY`, `ENCRYPTION_KEY`, `API_KEY`, `ATTESTOR_KEY`, `CALLBACK_TOKEN`) | Set |
+| End-to-end test of every endpoint | Script ready: `docs/TESTING.md` |
+| First pilot developer onboarded | Coda, after the end-to-end test passes |
+| Daraja sandbox credentials | You have them. Check them with `docs/TESTING.md` section 5. |
+| Daraja toolkit | Not built yet |
 | `chain-smoke` (boot the chain in CI) | Not confirmed green. Not needed for the product track. |
 
 ## 0. What runs where
@@ -120,12 +122,14 @@ The Workers Paid plan ($5/month) lifts these. Consider it before the first payin
 ## 7. Daraja callbacks
 
 The callback URL is `https://HOST/v1/callbacks/daraja/stk/<CALLBACK_TOKEN>`. It is disabled until `CALLBACK_TOKEN`
-is set, a wrong token answers 404, and it is rate limited (120 per minute). Callbacks are recorded in their own log
-(`GET /v1/callbacks`), apart from the event log, so a flood cannot erase real events.
+is set, a wrong token answers 404, and it is rate limited (120 per minute per Worker instance). Callbacks are stored in
+**D1** (table `daraja_callbacks`), apart from the event log, so they survive restarts, a flood cannot erase real events, and the
+"duplicate" flag is exact even when several Worker instances receive the same callback. Read them with `GET /v1/callbacks`.
 
 Still to do before real callbacks: verify each one by querying STK Push status, and never credit anything from the
-callback body alone. Callback records currently live in memory (they reset on restart); persist them in D1 when the
-Daraja toolkit is built.
+callback body alone (the Daraja toolkit will do this).
+
+**Test it with real Safaricom traffic first:** `docs/TESTING.md`, section 5 (`scripts/daraja-sandbox-check.mjs`).
 
 ## 8. Troubleshooting
 
@@ -141,7 +145,9 @@ Daraja toolkit is built.
 | Old behavior after a commit | The build failed. Worker -> Deployments -> open the latest build log. |
 | `ramp-state-machine-go` red | Open the job and read the first compile error. |
 
-## 9. Daraja sandbox credentials (do this last)
+## 9. Daraja sandbox credentials
+
+Once you have them, prove they work with `scripts/daraja-sandbox-check.mjs` (docs/TESTING.md, section 5) before we build the toolkit.
 
 Portal: https://developer.safaricom.co.ke
 

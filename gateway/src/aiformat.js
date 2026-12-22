@@ -323,7 +323,12 @@ function toolCallsFrom(list) {
 }
 
 export function workersAIInput(req, model, { stream }) {
-  const flat = (m) => (Array.isArray(m.content) && m.content.every((p) => p.type === 'text') ? { ...m, content: textOf(m.content) } : m);
+  // Workers AI rejects "content": null (verified against the live API, error 5006) but accepts "". An assistant message
+  // that only carries tool_calls has null content in the OpenAI format, so send an empty string instead.
+  const flat = (m) => {
+    if (Array.isArray(m.content) && m.content.every((p) => p.type === 'text')) return { ...m, content: textOf(m.content) };
+    return m.content === null || m.content === undefined ? { ...m, content: '' } : m;
+  };
   const input = { messages: req.messages.map(flat) };
   for (const k of ['max_tokens', 'temperature', 'top_p', 'seed', 'presence_penalty', 'frequency_penalty', 'stop', 'tools', 'tool_choice', 'parallel_tool_calls', 'response_format']) {
     if (req[k] !== undefined) input[k] = req[k];

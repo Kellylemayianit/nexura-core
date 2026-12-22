@@ -4,5 +4,10 @@
   "private": true,
   "type": "module",
   "engines": { "node": ">=22" },
-  "scripts": { "test": "node --test" }
+  "scripts": {
+    "test": "node --test",
+    "e2e": "node scripts/e2e-live.mjs test",
+    "register": "node scripts/e2e-live.mjs register",
+    "daraja:check": "node scripts/daraja-sandbox-check.mjs"
+  }
 }

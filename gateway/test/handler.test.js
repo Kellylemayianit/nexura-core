@@ -165,3 +165,30 @@ test('unknown route is a clean 404', async () => {
   assert.equal(r.status, 404);
   assert.equal((await r.json()).error.code, 'NOT_FOUND');
 });
+
+// ---- Daraja callbacks are durable and the duplicate flag is exact (audit: "callback records live in memory") ----
+import { createD1 } from './d1shim.js';
+
+test('callbacks persist in the database: a second Worker instance sees them and flags the repeat as a duplicate', async () => {
+  const db = createD1();
+  const opts = { apiKey: 'u', callbackToken: 'tok', db };
+  const cb = { Body: { stkCallback: { CheckoutRequestID: 'ws_CO_persist', ResultCode: 0, CallbackMetadata: { Item: [{ Name: 'Amount', Value: 25 }] } } } };
+  const instanceA = createStore();
+  const instanceB = createStore(); // a different Worker instance with its own (empty) memory
+  assert.equal((await call('/v1/callbacks/daraja/stk/tok', { method: 'POST', body: cb, store: instanceA, opts })).status, 200);
+  assert.equal((await call('/v1/callbacks/daraja/stk/tok', { method: 'POST', body: cb, store: instanceB, opts })).status, 200);
+  const list = (await (await call('/v1/callbacks', { store: instanceB, opts, headers: { 'x-api-key': 'u' } })).json()).callbacks;
+  assert.equal(list.length, 2);
+  assert.deepEqual(list.map((c) => [c.checkoutRequestId, c.resultCode, c.amount, c.duplicate]), [['ws_CO_persist', 0, 25, false], ['ws_CO_persist', 0, 25, true]]);
+});
+
+test('six identical callbacks arriving at once: exactly one is "new", the rest are flagged duplicate', async () => {
+  const db = createD1();
+  const opts = { apiKey: 'u', callbackToken: 'tok', db };
+  const cb = { Body: { stkCallback: { CheckoutRequestID: 'ws_CO_race', ResultCode: 1032 } } };
+  const rs = await Promise.all(Array.from({ length: 6 }, () => call('/v1/callbacks/daraja/stk/tok', { method: 'POST', body: cb, store: createStore(), opts })));
+  assert.deepEqual(rs.map((r) => r.status), Array(6).fill(200));
+  const list = (await (await call('/v1/callbacks', { store: createStore(), opts, headers: { 'x-api-key': 'u' } })).json()).callbacks;
+  assert.equal(list.filter((c) => c.duplicate === false).length, 1);
+  assert.equal(list.length, 6);
+});

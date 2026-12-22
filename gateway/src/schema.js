@@ -50,6 +50,13 @@ export const SCHEMA = [
      result TEXT, expires INTEGER NOT NULL,
      PRIMARY KEY (tenant, idem_key))`,
 
+  // Daraja (M-Pesa) callbacks, received only. The duplicate flag is computed inside the INSERT, so it is exact
+  // across Worker instances and restarts.
+  `CREATE TABLE IF NOT EXISTS daraja_callbacks (
+     id INTEGER PRIMARY KEY AUTOINCREMENT, at TEXT NOT NULL, checkout_request_id TEXT NOT NULL,
+     result_code INTEGER, amount INTEGER, duplicate INTEGER NOT NULL DEFAULT 0)`,
+  `CREATE INDEX IF NOT EXISTS daraja_cb_req ON daraja_callbacks (checkout_request_id)`,
+
   `CREATE TABLE IF NOT EXISTS recs_items (
      tenant TEXT NOT NULL, space TEXT NOT NULL, id TEXT NOT NULL, title TEXT, tags TEXT NOT NULL,
      PRIMARY KEY (tenant, space, id))`,

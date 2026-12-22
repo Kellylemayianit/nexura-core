@@ -42,7 +42,7 @@ code on 17 Dec 2026; all of the repo-level findings reproduced. This file tracks
 |---|---|
 | One API key for users, attestors, admin; open if unset | **Fixed**: three roles with three keys; any role without a key is closed. Platform uses per-developer keys plus an admin key. |
 | Release workflow on every push with write access; floating refs | **Partly**: now tag/manual only; 3 actions pinned to commit hashes. Still unpinned: `ignite/cli/...@main`, `delete-tag-and-release`, `action-gh-release`, `setup-node` (needs exact hashes, which could not be looked up from the build sandbox). |
-| Callback needs no authentication; 250 fake calls erased real events | **Fixed**: secret path token, rate limit, separate log. Callback records are still in memory; persist when Daraja is built. |
+| Callback needs no authentication; 250 fake calls erased real events | **Fixed**: secret path token, rate limit, separate log, and callbacks are now stored in D1 with an exact duplicate flag across Worker instances. |
 | `safetyBps` of 1,000,000 accepted | **Fixed** in the gateway (max 10,000). On-chain check **Open**. |
 | `counterparty_commitment` is a guessable plain hash | **Open** (chain/proto): use a keyed hash or random salt |
 | `mintingPaused: "false"` pauses minting | **Fixed** (must be a real boolean) |

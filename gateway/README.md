@@ -8,7 +8,7 @@ Two parts:
 2. **Product APIs** (developer key required): AI gateway, loyalty ledger, recommendations, plus accounts, keys and usage.
 
 ```
-cd gateway && npm test     # 140 tests, no installs needed (Node 22)
+cd gateway && npm test     # 152 tests, no installs needed (Node 22)
 ```
 
 ## Access model
@@ -74,7 +74,10 @@ In sandbox, `mock-1` (or any `mock...`) uses the built-in mock provider, which a
 - `google`: Gemini through Google's OpenAI-compatible endpoint (supports tools and streaming). Only `api_key` and `models`; the URL is fixed.
 - `workers-ai`: Cloudflare Workers AI through the `AI` binding in `wrangler.jsonc`. **No api_key.** Older `@cf/...` models answer
   in a `{response, tool_calls}` shape and newer models in full OpenAI shape; both are handled. Model names go in as
-  `wai/@cf/meta/llama-3.1-8b-instruct`. Without the binding, adding one answers 503 `WORKERS_AI_NOT_CONFIGURED`.
+  `wai/@cf/meta/llama-3.3-70b-instruct-fp8-fast`. Without the binding, adding one answers 503 `WORKERS_AI_NOT_CONFIGURED`.
+  Checked against the live Workers AI API (Dec 2026): answers carry OpenAI-style `choices` (older models also a `response` field), tool calls
+  come back as `tool_calls`, and an assistant message with `content: null` is **rejected**, so Nexura sends `""` instead. Model names change:
+  list the current ones in the Cloudflare dashboard (AI, Workers AI, Models).
 
 **Provider guards** (per provider, optional):
 - `rpm` / `rpd`: requests per minute / per UTC day, counted atomically. A limited target is **skipped without sending anything** and
@@ -141,6 +144,17 @@ GET  /v1/recs/popular      GET /v1/recs/stats
 ```
 
 Add `?space=name` to keep separate catalogs.
+
+## Scripts (run from your own terminal; see docs/TESTING.md)
+
+| Script | What it does |
+|---|---|
+| `scripts/e2e-live.mjs test` | Tests **every endpoint** of a deployment end to end (13 sections, about 150 checks). One file, no packages. |
+| `scripts/e2e-live.mjs register` | Registers a fresh developer account and prints its key(s) once. |
+| `scripts/daraja-sandbox-check.mjs` | Checks your Safaricom sandbox credentials and that Safaricom's callback reaches your Worker. Sandbox only. |
+| `scripts/sdk-conformance.mjs` | Runs the real OpenAI SDK against the Worker code with scripted providers (`npm install --no-save openai` first). |
+
+The first two scripts are also run by `npm test` against the real Worker code, so they cannot drift out of date.
 
 ## Configuration (Worker bindings and secrets)
 
