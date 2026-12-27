@@ -1,0 +1,44 @@
+# Runs the full end-to-end test (about 150 checks) against your LIVE Worker. Manual only: Actions tab, "live-e2e", Run workflow.
+# Needs these repository secrets (Settings, Secrets and variables, Actions): NEXURA_ADMIN_KEY (required),
+# NEXURA_API_KEY, NEXURA_ATTESTOR_KEY, NEXURA_CALLBACK_TOKEN (optional: they switch on the ramp-simulation and callback checks).
+# The test creates throwaway developers (e2e-...@example.test), makes about 7 tiny real Workers AI calls, and never prints keys.
+name: live-e2e
+on:
+  workflow_dispatch:
+    inputs:
+      skip_workers_ai:
+        description: "Skip the real Workers AI checks"
+        type: boolean
+        default: false
+permissions:
+  contents: read
+concurrency:
+  group: live-e2e
+  cancel-in-progress: false
+jobs:
+  e2e:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      NEXURA_URL: ${{ vars.NEXURA_URL || 'https://nexura-core.kaelentechnologies.workers.dev' }}
+      ADMIN_KEY: ${{ secrets.NEXURA_ADMIN_KEY }}
+      API_KEY: ${{ secrets.NEXURA_API_KEY }}
+      ATTESTOR_KEY: ${{ secrets.NEXURA_ATTESTOR_KEY }}
+      CALLBACK_TOKEN: ${{ secrets.NEXURA_CALLBACK_TOKEN }}
+      SKIP_WORKERS_AI: ${{ inputs.skip_workers_ai && '1' || '0' }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Node version (the test needs 18 or newer)
+        run: |
+          node --version
+          node -e "if (Number(process.versions.node.split('.')[0]) < 18) process.exit(1)"
+      - name: Add the official OpenAI SDK for the SDK check (not saved to the repo)
+        working-directory: gateway
+        run: npm install --no-save --no-audit --no-fund openai
+      - name: Run every check against the live Worker
+        working-directory: gateway
+        run: node scripts/e2e-live.mjs test 2>&1 | tee ../e2e.log; exit "${PIPESTATUS[0]}"
+      - name: Show the result on the run page
+        if: always()
+        run: |
+          { echo '### Live end-to-end result'; echo '```'; tail -n 45 e2e.log; echo '```'; } >> "$GITHUB_STEP_SUMMARY"

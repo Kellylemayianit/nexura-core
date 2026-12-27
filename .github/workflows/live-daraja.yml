@@ -1,0 +1,32 @@
+# Checks your Safaricom SANDBOX credentials and that Safaricom's callback reaches your Worker. Manual only.
+# Repository secrets needed: DARAJA_CONSUMER_KEY, DARAJA_CONSUMER_SECRET, DARAJA_PASSKEY (all from the SANDBOX app),
+# NEXURA_CALLBACK_TOKEN and NEXURA_API_KEY (the same values as on the Worker).
+# Use ONLY sandbox credentials here. Never add production Daraja credentials to GitHub.
+name: live-daraja
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: live-daraja
+  cancel-in-progress: false
+jobs:
+  daraja:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      NEXURA_URL: ${{ vars.NEXURA_URL || 'https://nexura-core.kaelentechnologies.workers.dev' }}
+      DARAJA_CONSUMER_KEY: ${{ secrets.DARAJA_CONSUMER_KEY }}
+      DARAJA_CONSUMER_SECRET: ${{ secrets.DARAJA_CONSUMER_SECRET }}
+      DARAJA_PASSKEY: ${{ secrets.DARAJA_PASSKEY }}
+      CALLBACK_TOKEN: ${{ secrets.NEXURA_CALLBACK_TOKEN }}
+      API_KEY: ${{ secrets.NEXURA_API_KEY }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Run the Daraja sandbox check
+        working-directory: gateway
+        run: node scripts/daraja-sandbox-check.mjs 2>&1 | tee ../daraja.log; exit "${PIPESTATUS[0]}"
+      - name: Show the result on the run page
+        if: always()
+        run: |
+          { echo '### Daraja sandbox result'; echo '```'; tail -n 30 daraja.log; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
