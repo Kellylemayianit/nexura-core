@@ -219,7 +219,6 @@ const chunk = (id, model, delta, finish = null) => ({ id, object: 'chat.completi
 // Upstream is already OpenAI format: forward chunks, watch for errors, remember usage.
 export class OpenAIStream {
   constructor() { this.usage = null; this.done = false; }
-  synthUsage() { return false; } // the upstream sends its own usage chunk
   feed(ev) {
     if (ev.data === '[DONE]') { this.done = true; return []; }
     let j;
@@ -269,7 +268,6 @@ export class AnthropicStream {
     }
     return out;
   }
-  synthUsage() { return true; }
   finish() {
     const out = [];
     if (this.sentRole) out.push(chunk(this.id, this.model, {}, this.finish_reason ?? 'stop'));
@@ -351,20 +349,28 @@ export function fromWorkersAI(out, req) {
 }
 
 export class WorkersAIStream {
-  constructor(model) { this.id = `chatcmpl-${rid().slice(5)}`; this.model = model; this.usage = null; this.mode = null; this.sentRole = false; this.nTools = 0; this.hadTools = false; this.done = false; }
-  synthUsage() { return this.mode === 'legacy'; } // legacy shape has no usage chunk of its own
+  // Workers AI streams overlap three formats in one stream (captured live, Dec 2026): OpenAI-style chunks that also carry
+  // per-chunk (incremental) usage plus extra fields, a zero-usage chunk with empty choices, and a trailing legacy-style
+  // event {"response":"","usage":{real totals}}. We forward only standard OpenAI fields, take the real totals from the
+  // trailing event (or the sum of the per-chunk usage if it never comes), and never emit a chunk for the trailing event.
+  constructor(model) { this.id = `chatcmpl-${rid().slice(5)}`; this.model = model; this.totals = null; this.sum = { input_tokens: 0, output_tokens: 0 }; this.mode = null; this.sentRole = false; this.nTools = 0; this.hadTools = false; this.done = false; }
+  get usage() { return this.totals ?? (this.sum.input_tokens || this.sum.output_tokens ? { ...this.sum } : null); }
   feed(ev) {
     if (ev.data === '[DONE]') { this.done = true; return []; }
     let j;
     try { j = JSON.parse(ev.data); } catch { return []; }
     if (j.error) throw Object.assign(new Error(String(j.error.message ?? j.error).slice(0, 200)), { upstream: true });
-    if (Array.isArray(j.choices) || j.object === 'chat.completion.chunk') { // newer models: already OpenAI chunks
+    const u = j.usage ? { input_tokens: j.usage.prompt_tokens ?? 0, output_tokens: j.usage.completion_tokens ?? 0 } : null;
+    const real = u && (u.input_tokens > 0 || u.output_tokens > 0);
+    if (Array.isArray(j.choices) || j.object === 'chat.completion.chunk') { // OpenAI-style chunk
       this.mode = 'openai';
-      if (j.usage) this.usage = { input_tokens: j.usage.prompt_tokens ?? 0, output_tokens: j.usage.completion_tokens ?? 0 };
-      return [j];
+      if (!j.choices?.length) { if (real) this.totals = u; return []; } // usage-only chunk: never forwarded; we send our own at the end
+      if (u) { this.sum.input_tokens += u.input_tokens; this.sum.output_tokens += u.output_tokens; }
+      return [{ id: j.id ?? this.id, object: 'chat.completion.chunk', created: j.created ?? Math.floor(Date.now() / 1000), model: this.model, choices: j.choices.map((c) => ({ index: c.index ?? 0, delta: c.delta ?? {}, finish_reason: c.finish_reason ?? null })) }];
     }
-    this.mode ??= 'legacy';
-    if (j.usage) this.usage = { input_tokens: j.usage.prompt_tokens ?? 0, output_tokens: j.usage.completion_tokens ?? 0 };
+    if (this.mode === 'openai') { if (real) this.totals = u; return []; } // the trailing totals event of an OpenAI-style stream
+    this.mode ??= 'legacy'; // older models: {response: "..."} events
+    if (real) this.totals = u;
     const out = [];
     const calls = toolCallsFrom(j.tool_calls);
     if (!this.sentRole && (typeof j.response === 'string' || calls.length)) { this.sentRole = true; out.push(chunk(this.id, this.model, { role: 'assistant', content: '' })); }

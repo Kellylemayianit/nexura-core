@@ -8,7 +8,7 @@ Two parts:
 2. **Product APIs** (developer key required): AI gateway, loyalty ledger, recommendations, plus accounts, keys and usage.
 
 ```
-cd gateway && npm test     # 152 tests, no installs needed (Node 22)
+cd gateway && npm test     # 156 tests, no installs needed (Node 22)
 ```
 
 ## Access model

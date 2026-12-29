@@ -505,11 +505,15 @@ async function executeStream(ctx, auth, s) {
   const later = (status) => ctx.waitUntil(finalize(status));
 
   // Returns how many chunks were actually sent to the client.
+  let usageForwarded = false; // did a real usage chunk already reach the client?
   const send = (controller, chunks) => {
     let sent = 0;
     for (const c of chunks) {
       acc.add(c);
-      if (c.choices?.length === 0 && c.usage) { if (!req.include_usage) continue; } // usage-only chunk: forward only if the client asked
+      if (c.choices?.length === 0 && c.usage) { // usage-only chunk: forward only if the client asked
+        if (!req.include_usage) continue;
+        usageForwarded = true;
+      }
       controller.enqueue(sseData(c));
       sent++;
     }
@@ -529,7 +533,7 @@ async function executeStream(ctx, auth, s) {
           if (r.done) {
             const tail = parser.flush().flatMap((ev) => translator.feed(ev));
             send(controller, [...tail, ...translator.finish()]);
-            if (req.include_usage && translator.synthUsage()) controller.enqueue(sseData(usageChunk(acc.id ?? translator.id, t.model, translator.usage ?? { input_tokens: estimateTokens(charsOf(req.messages)), output_tokens: estimateTokens(acc.text.length) })));
+            if (req.include_usage && !usageForwarded) controller.enqueue(sseData(usageChunk(acc.id ?? translator.id, t.model, translator.usage ?? { input_tokens: estimateTokens(charsOf(req.messages)), output_tokens: estimateTokens(acc.text.length) })));
             controller.enqueue(SSE_DONE);
             closed = true;
             controller.close();

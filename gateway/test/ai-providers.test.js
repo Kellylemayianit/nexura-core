@@ -458,3 +458,83 @@ test('x-nexura-meter on a stream is recorded when the stream ends successfully',
   await p.settle();
   assert.equal((await (await as('/v1/usage')).json()).totals.find((t) => t.product === 'meter:seconds').units, 30);
 });
+
+// ================================================================ Workers AI: the REAL stream shape (captured live, Dec 2026)
+// One stream mixes three formats: OpenAI-style chunks that also carry incremental per-chunk usage and extra fields,
+// a zero-usage chunk with empty choices, and a trailing legacy-style event holding the real totals.
+const liveShapedStream = ({ withTotals = true } = {}) => {
+  const base = { id: 'chatcmpl-up1', object: 'chat.completion.chunk', created: 1798337912, model: '@cf/meta/llama-3.3-70b-instruct-sd', response: '', tool_calls: [], p: 'abcdefgh' };
+  const u = (pt, ct, n) => ({ prompt_tokens: pt, completion_tokens: ct, total_tokens: pt + ct, neurons: n });
+  return [
+    { ...base, choices: [{ index: 0, delta: { role: 'assistant', content: '' }, finish_reason: null }], usage: u(40, 0, 1.1) },
+    { ...base, response: 'four', choices: [{ index: 0, delta: { content: 'four' }, finish_reason: null }], usage: u(0, 1, 0.1) },
+    { ...base, response: ' five six', choices: [{ index: 0, delta: { content: ' five six' }, finish_reason: 'stop' }], usage: u(0, 3, 0.4) },
+    { ...base, choices: [], usage: u(0, 0, 0) },
+    ...(withTotals ? [{ response: '', tool_calls: [], usage: u(40, 4, 1.88), p: 'abcd' }] : []),
+    DONE,
+  ];
+};
+const addWai = (as) => as('/v1/ai/providers/wai', { method: 'PUT', body: { type: 'workers-ai', models: ['@cf/meta/llama-3.3-70b-instruct-fp8-fast'] } });
+const WAI = 'wai/@cf/meta/llama-3.3-70b-instruct-fp8-fast';
+
+test('workers-ai live stream shape: clean OpenAI chunks, no stray role chunk, exact usage as the LAST chunk when asked', async () => {
+  const ai = scriptedAi(() => sseRes(liveShapedStream()).body);
+  const p = platform({ ai });
+  const { as } = await p.developer();
+  await addWai(as);
+  const events = parseSse(await (await completions(as, { model: WAI, messages: msg(), stream: true, stream_options: { include_usage: true } })).text());
+  assert.equal(events.at(-1), '[DONE]');
+  const chunks = events.filter((e) => e !== '[DONE]');
+  assert.deepEqual(chunks.at(-1).usage, { prompt_tokens: 40, completion_tokens: 4, total_tokens: 44 }); // the real totals, not the zero-usage chunk
+  assert.equal(chunks.at(-1).choices.length, 0);
+  assert.equal(chunks.filter((c) => c.choices[0]?.delta?.role === 'assistant').length, 1); // exactly one role chunk, and it is first
+  assert.equal(chunks[0].choices[0].delta.role, 'assistant');
+  assert.equal(chunks.map((c) => c.choices[0]?.delta?.content ?? '').join(''), 'four five six');
+  assert.equal(chunks.find((c) => c.choices[0]?.finish_reason).choices[0].finish_reason, 'stop');
+  assert.equal(chunks.filter((c) => c.usage).length, 1); // usage appears once, at the end
+  for (const c of chunks) {
+    assert.deepEqual(Object.keys(c).filter((k) => !['id', 'object', 'created', 'model', 'choices', 'usage'].includes(k)), [], 'no Workers AI extras (response, p, tool_calls, neurons) leak to the client');
+    assert.equal(c.model, '@cf/meta/llama-3.3-70b-instruct-fp8-fast'); // the requested model, not the provider's internal variant
+  }
+  await p.settle();
+  const entry = (await logs(as))[0].payload;
+  assert.deepEqual(entry.usage, { input_tokens: 40, output_tokens: 4 });
+  assert.equal(entry.usage_source, 'provider');
+  assert.equal(entry.model, '@cf/meta/llama-3.3-70b-instruct-fp8-fast');
+  assert.equal((await aiUsage(as)).units, 44);
+});
+
+test('workers-ai live stream shape: no usage chunk unless asked, and the last chunk is then the finish chunk', async () => {
+  const ai = scriptedAi(() => sseRes(liveShapedStream()).body);
+  const p = platform({ ai });
+  const { as } = await p.developer();
+  await addWai(as);
+  const chunks = parseSse(await (await completions(as, { model: WAI, messages: msg(), stream: true })).text()).filter((e) => e !== '[DONE]');
+  assert.ok(!chunks.some((c) => c.usage));
+  assert.equal(chunks.at(-1).choices[0].finish_reason, 'stop');
+  await p.settle();
+  assert.equal((await aiUsage(as)).units, 44); // metering is exact even when the client does not ask for usage
+});
+
+test('workers-ai live stream shape: if the trailing totals event never arrives, the per-chunk usage is summed', async () => {
+  const ai = scriptedAi(() => sseRes(liveShapedStream({ withTotals: false })).body);
+  const p = platform({ ai });
+  const { as } = await p.developer();
+  await addWai(as);
+  const chunks = parseSse(await (await completions(as, { model: WAI, messages: msg(), stream: true, stream_options: { include_usage: true } })).text()).filter((e) => e !== '[DONE]');
+  assert.deepEqual(chunks.at(-1).usage, { prompt_tokens: 40, completion_tokens: 4, total_tokens: 44 });
+  await p.settle();
+  assert.equal((await logs(as))[0].payload.usage_source, 'provider');
+});
+
+test('a provider that never sends usage still gets a usage chunk (estimated, and marked) when the client asks', async () => {
+  const f = scriptedFetch(() => sseRes([oc({ role: 'assistant', content: '' }), oc({ content: 'no usage here' }), oc({}, 'stop'), DONE]));
+  const p = platform({ fetch: f });
+  const { as } = await p.developer();
+  await addOpenai(as);
+  const chunks = parseSse(await (await completions(as, { model: 'oa/m', messages: msg('hello'), stream: true, stream_options: { include_usage: true } })).text()).filter((e) => e !== '[DONE]');
+  assert.ok(chunks.at(-1).usage.total_tokens > 0);
+  assert.equal(chunks.at(-1).choices.length, 0);
+  await p.settle();
+  assert.equal((await logs(as))[0].payload.usage_source, 'estimated');
+});

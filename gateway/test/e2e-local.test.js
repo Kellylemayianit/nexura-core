@@ -12,7 +12,18 @@ import { runE2E, register } from '../scripts/e2e-live.mjs';
 const fakeAi = {
   async run(model, input) {
     if (input.messages.some((m) => m.content === null || m.content === undefined)) throw new Error("5006: AiError: Bad input: Type mismatch of '/messages/1/content', 'string' not in 'null'");
-    if (input.stream) return sseRes([{ response: 'po' }, { response: 'ng' }, { usage: { prompt_tokens: 6, completion_tokens: 2 } }, 'data: [DONE]\n\n']).body;
+    if (input.stream) { // the REAL stream shape, captured from the live API: OpenAI chunks + extras, zero-usage chunk, trailing totals
+      const base = { id: 'chatcmpl-up', object: 'chat.completion.chunk', created: 1, model: '@cf/meta/llama-3.3-70b-instruct-sd', response: '', tool_calls: [], p: 'x' };
+      const u = (pt, ct) => ({ prompt_tokens: pt, completion_tokens: ct, total_tokens: pt + ct, neurons: 1 });
+      return sseRes([
+        { ...base, choices: [{ index: 0, delta: { role: 'assistant', content: '' }, finish_reason: null }], usage: u(6, 0) },
+        { ...base, choices: [{ index: 0, delta: { content: 'po' }, finish_reason: null }], usage: u(0, 1) },
+        { ...base, choices: [{ index: 0, delta: { content: 'ng' }, finish_reason: 'stop' }], usage: u(0, 1) },
+        { ...base, choices: [], usage: u(0, 0) },
+        { response: '', tool_calls: [], usage: u(6, 2) },
+        'data: [DONE]\n\n',
+      ]).body;
+    }
     const last = input.messages.at(-1);
     if (input.tools && last.role !== 'tool') {
       return { choices: [{ message: { role: 'assistant', content: null, tool_calls: [{ id: 'chatcmpl-tool-1', type: 'function', function: { name: input.tools[0].function.name, arguments: '{"city":"Nairobi"}' } }] }, finish_reason: 'tool_calls' }], usage: { prompt_tokens: 20, completion_tokens: 5 } };
