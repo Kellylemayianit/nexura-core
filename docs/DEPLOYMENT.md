@@ -2,7 +2,7 @@
 
 Everything here works from a browser plus `curl`. Nothing needs to be installed on your PC.
 
-## Status (21 Dec 2026)
+## Status (30 Dec 2026)
 
 | Item | State |
 |---|---|
@@ -10,9 +10,10 @@ Everything here works from a browser plus `curl`. Nothing needs to be installed 
 | Worker `nexura-core` deployed from GitHub (Workers Builds, branch `main`, root `gateway`) | Done. Every commit to `main` redeploys. |
 | D1 database `nexura-platform` and KV namespace `nexura-cache` | Created. Bound in `gateway/wrangler.jsonc`. |
 | Worker secrets (`ADMIN_KEY`, `ENCRYPTION_KEY`, `API_KEY`, `ATTESTOR_KEY`, `CALLBACK_TOKEN`) | Set |
-| End-to-end test of every endpoint | Script ready: `docs/TESTING.md` |
-| First pilot developer onboarded | Coda, after the end-to-end test passes |
-| Daraja sandbox credentials | You have them. Check them with `docs/TESTING.md` section 5. |
+| End-to-end test of every endpoint | **Done** (`live-e2e`: 156/156 passed on 30 Dec 2026) |
+| Worker Observability logs | **Enabled** on `nexura-core` |
+| First pilot developer onboarded | Ready for Coda (e2e + Daraja sandbox green) |
+| Daraja sandbox credentials & callback | **Verified** (`live-daraja`: 5/5 passed on 30 Dec 2026) |
 | Daraja toolkit | Not built yet |
 | `chain-smoke` (boot the chain in CI) | Not confirmed green. Not needed for the product track. |
 
@@ -171,3 +172,14 @@ Never paste them into the repo, an issue, or a chat.
 
 Going live later means different credentials, `https://api.safaricom.co.ke`, a real shortcode and a
 regenerated security credential. Treat that as a separate step.
+
+## 10. Current capabilities and limitations
+
+- **Live & verified:** Developer accounts (KYC/KYB gating, `nx_test_`/`nx_live_`, daily quotas, usage metering), AI Gateway (OpenAI-compat + Nexura endpoints, streaming, tools, `openai`/`anthropic`/`google`/`workers-ai`, fallback, RPM/RPD guards, cooldowns, idempotency, hash-chained logs), Loyalty ledger, Recommendations, Ramp simulation, and Daraja callback storage.
+- **Limitations / still to build:**
+  - **Free-plan ceilings:** Workers Free (10 ms CPU/request) and D1/KV free quotas (section 6) apply until upgraded to Workers Paid ($5/month).
+  - **Manual billing:** Usage counters are exact, but automated invoicing/payment collection is not built yet.
+  - **Pilot-scale recommendations:** Recomputes per request (reads up to 20,000 events per space).
+  - **Daraja toolkit & real money:** Only the callback receiver and sandbox check exist; production STK Push, status verification, and reconciliation are not built yet. Ramp simulation is in-memory and moves no real money.
+  - **Hub chain parked:** `x/ramp`, `x/fiatoracle`, `x/zoneregistry`, `x/nexuratex`, and `x/identitymap` are scaffolds on Cosmos SDK 0.50 (EOL) pending the stack upgrade and `MsgStartPayout` proto redesign (`docs/AUDIT.md`).
+  - **Repository:** Public on GitHub with no `LICENSE` file yet.
